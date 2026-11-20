@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
-from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_HALF_EVEN, Context, Decimal, localcontext
+from datetime import UTC, datetime
+from decimal import Context, Decimal, localcontext
 from typing import Literal
 
 from pydantic import TypeAdapter
@@ -38,18 +38,17 @@ from tivelo_contracts.execution import (
 from tivelo_contracts.market import FeeQuote, ReferencePrice
 from tivelo_contracts.protocols import ExecutionRules, PriceViewProvider
 
-from .order_rules import bind_order_rules
+from . import _rust_match as _native
+from .order_rules import bind_order_rules as bind_order_rules
 
 _POSITIVE = TypeAdapter(PositiveDecimal)
 _NONNEGATIVE = TypeAdapter(NonNegativeDecimal)
-_QUANTUM = Decimal("0.000000000001")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
-@dataclass(frozen=True)
-class _Lot:
-    quantity: Decimal
-    cost: Decimal
-    sellable_at: datetime
+def _epoch_us(at: datetime) -> int:
+    elapsed = at - _EPOCH
+    return (elapsed.days * 86400 + elapsed.seconds) * 1000000 + elapsed.microseconds
 
 
 @dataclass(frozen=True)
@@ -123,8 +122,7 @@ class CashEquityAccount:
             parameters_json=self._policy.model_dump_json(),
         )
         self._continuous_orders = order_expiry in ("end_of_day", "confirmed_end_of_day")
-        self._cash = self.initial_capital
-        self._lots: dict[str, tuple[_Lot, ...]] = {}
+        self._inventory = _native.Inventory(str(self.initial_capital))
         self._pending: dict[str, _Order] = {}
         self._submitted: dict[tuple[str, datetime], _Order] = {}
         self._continuous_pin: (
@@ -181,6 +179,13 @@ class CashEquityAccount:
             if self.dividend_treatment == "gross_before_personal_tax"
             else ()
         )
+
+    @property
+    def _cash(self) -> Decimal:
+        return Decimal(self._inventory.cash)
+
+    def _quantity(self, key, at=None) -> Decimal:
+        return Decimal(self._inventory.quantity(key, None if at is None else _epoch_us(at)))
 
     def _time(self, at: datetime, *, advance=False) -> datetime:
         at = utc_datetime(at)
@@ -381,138 +386,9 @@ class CashEquityAccount:
             ),
         )
         with localcontext(Context(prec=96)):
-            for order in pending:
-                if at < order.eligible_at:
-                    continue
-                if self.order_expiry == "next_session" and at > order.eligible_at:
-                    self._blocked(order, at, "missed_eligible_open")
-                    continue
-                key = order.signal.instrument_id
-                security = instruments.get(key)
-                if security is None:
-                    raise TiveloError(
-                        ErrorCode.DATA_COVERAGE_INSUFFICIENT,
-                        "Historical instrument state is missing",
-                    )
-                if security.instrument_id != key or security.asset_class not in ("equity", "fund"):
-                    raise TiveloError(
-                        ErrorCode.UNSUPPORTED_ASSET,
-                        "Cash equity account cannot execute this instrument",
-                    )
-                if (
-                    security.quote_currency != self.currency
-                    or security.settlement_currency != self.currency
-                ):
-                    raise TiveloError(
-                        ErrorCode.UNSUPPORTED_CAPABILITY,
-                        "Multi-currency settlement needs another account model",
-                    )
-                if (
-                    security.available_at > at
-                    or security.valid_from > at
-                    or (security.valid_to is not None and at >= security.valid_to)
-                ):
-                    raise TiveloError(
-                        ErrorCode.FUTURE_INFORMATION, "Instrument state is not known/effective"
-                    )
-                if not security.tradable:
-                    self._blocked(order, at, "not_tradable")
-                    continue
-                if not rules.is_open(security, at=at):
-                    self._blocked(order, at, "outside_trading_session")
-                    continue
-                if key not in raw_prices:
-                    self._blocked(order, at, "no_opening_quote")
-                    continue
-                quote = _POSITIVE.validate_python(raw_prices[key])
-                term = rules.trading_terms(security, at=at)
-                order_rules = bind_order_rules(
-                    rules,
-                    security,
-                    order.signal.order_type,
-                    at=at,
-                    trading_terms=term,
-                )
-                if order_rules is None:
-                    self._blocked(order, at, "unsupported_order_type")
-                    continue
-                if quote % term.price_tick:
-                    raise TiveloError(
-                        ErrorCode.CONTRACT_INVALID, "Raw execution price violates the market tick"
-                    )
-                if order.raw_limit is not None and order.raw_limit % term.price_tick:
-                    self._blocked(order, at, "invalid_limit_tick")
-                    continue
-                bounds = rules.price_bounds(security, references.get(key), at=at)
-                price = quote * (
-                    1 + (slippage if order.signal.side == "buy" else -slippage) / 10000
-                )
-                price = (price / term.price_tick).to_integral_value(
-                    rounding=ROUND_CEILING if order.signal.side == "buy" else ROUND_DOWN
-                ) * term.price_tick
-                if price <= 0:
-                    raise TiveloError(
-                        ErrorCode.CONTRACT_INVALID,
-                        "Slippage produces a nonpositive execution price",
-                    )
-                if bounds.state == "limited":
-                    assert bounds.lower is not None and bounds.upper is not None
-                    if quote < bounds.lower or quote > bounds.upper:
-                        raise TiveloError(
-                            ErrorCode.CONTRACT_INVALID,
-                            "Raw execution price lies outside exchange bounds",
-                        )
-                    if (
-                        order.raw_limit is not None
-                        and not bounds.lower <= order.raw_limit <= bounds.upper
-                    ):
-                        self._blocked(order, at, "limit_price_out_of_bounds")
-                        continue
-                    if order.signal.side == "buy" and price >= bounds.upper:
-                        self._blocked(order, at, "limit_up")
-                        continue
-                    if order.signal.side == "sell" and price <= bounds.lower:
-                        self._blocked(order, at, "limit_down")
-                        continue
-                if order.raw_limit is not None and (
-                    (order.signal.side == "buy" and price > order.raw_limit)
-                    or (order.signal.side == "sell" and price < order.raw_limit)
-                ):
-                    self._blocked(order, at, "limit_price_not_met")
-                    continue
-                available = sum(
-                    (lot.quantity for lot in self._lots.get(key, ()) if lot.sellable_at <= at),
-                    Decimal(0),
-                )
-                legal_quantity = order_rules.quantity(
-                    order.signal.side,
-                    order.quantity,
-                    available=available if order.signal.side == "sell" else None,
-                )
-                if legal_quantity != order.quantity:
-                    self._blocked(
-                        order,
-                        at,
-                        "insufficient_sellable_quantity"
-                        if order.signal.side == "sell" and order.quantity > available
-                        else "invalid_quantity",
-                    )
-                    continue
-                fees = rules.fee_breakdown(
-                    security, order.signal.side, order.quantity, price, at=at
-                )
-                notional = price * order.quantity
-                if fees.currency != self.currency or fees.notional != notional:
-                    raise TiveloError(
-                        ErrorCode.CONTRACT_INVALID, "Fee quote uses another currency or notional"
-                    )
-                debit = (
-                    notional + fees.total if order.signal.side == "buy" else fees.total - notional
-                )
-                if debit > self._cash:
-                    self._blocked(order, at, "insufficient_cash")
-                    continue
-                self._fill(order, security, price, fees, at, rules)
+            _native.match_openings(
+                self, pending, at, (instruments, raw_prices, references), rules, str(slippage),
+            )
 
     def _fill(
         self,
@@ -534,34 +410,22 @@ class CashEquityAccount:
             )
         filled_at = filled_at or at
         key = security.instrument_id
+        unlock = None
         if order.signal.side == "buy":
             unlock = utc_datetime(rules.sellable_at(security, filled_at))
             if unlock < filled_at:
                 raise TiveloError(ErrorCode.CONTRACT_INVALID, "Settlement precedes execution")
-            cash_delta = -(price * quantity + fees.total)
-            lots = (*self._lots.get(key, ()), _Lot(quantity, -cash_delta, unlock))
-            quantity_delta = quantity
-        else:
-            cash_delta = price * quantity - fees.total
-            remaining, revised = quantity, []
-            for lot in self._lots.get(key, ()):
-                sold = min(lot.quantity, remaining) if lot.sellable_at <= filled_at else Decimal(0)
-                remaining -= sold
-                if sold < lot.quantity:
-                    cost = (
-                        lot.cost
-                        if sold == 0
-                        else (lot.cost * (lot.quantity - sold) / lot.quantity).quantize(
-                            _QUANTUM, rounding=ROUND_HALF_EVEN
-                        )
-                    )
-                    revised.append(replace(lot, quantity=lot.quantity - sold, cost=cost))
-            if remaining:
-                raise TiveloError(
-                    ErrorCode.CONTRACT_INVALID, "Rule provider overstates sellable quantity"
-                )
-            lots, quantity_delta = tuple(revised), -quantity
-        cash = _NONNEGATIVE.validate_python(self._cash + cash_delta)
+        update = self._inventory.prepare_fill(
+            key, str(price), str(quantity), str(fees.total), _epoch_us(filled_at),
+            None if unlock is None else _epoch_us(unlock),
+        )
+        if update is None:
+            raise TiveloError(
+                ErrorCode.CONTRACT_INVALID, "Rule provider overstates sellable quantity"
+            )
+        _NONNEGATIVE.validate_python(Decimal(update.cash))
+        cash_delta = Decimal(update.cash_delta)
+        quantity_delta = Decimal(update.quantity_delta)
         entry = LedgerEntry(
             entry_id=f"ledger:{len(self._ledger) + 1}",
             at=at,
@@ -583,7 +447,7 @@ class CashEquityAccount:
             filled_quantity=filled,
             filled_at=filled_at,
         )
-        self._cash, self._lots[key] = cash, lots
+        self._inventory.commit(update)
         self._ledger.append(entry)
         if complete:
             self._pending.pop(order.order_id)
@@ -615,15 +479,11 @@ class CashEquityAccount:
                 Position(
                     instrument_id=key,
                     currency=self.currency,
-                    quantity=sum((lot.quantity for lot in lots), Decimal(0)),
-                    sellable_quantity=sum(
-                        (lot.quantity for lot in lots if lot.sellable_at <= at), Decimal(0)
-                    )
-                    - reserved_shares.get(key, Decimal(0)),
-                    cost=sum((lot.cost for lot in lots), Decimal(0)),
+                    quantity=Decimal(quantity),
+                    sellable_quantity=Decimal(sellable) - reserved_shares.get(key, Decimal(0)),
+                    cost=Decimal(cost),
                 )
-                for key, lots in sorted(self._lots.items())
-                if lots
+                for key, quantity, sellable, cost in self._inventory.positions(_epoch_us(at))
             )
             receivable = sum(self._receivables.values(), Decimal(0))
         return Portfolio(
@@ -642,16 +502,20 @@ class CashEquityAccount:
         at = self._time(at)
         state = self.snapshot(at)
         with localcontext(Context(prec=96)):
-            equity = self._cash + state.cash[0].receivable
+            receivable = state.cash[0].receivable
+            raw_marks = []
             for position in state.positions:
                 if position.instrument_id not in raw_prices:
                     raise TiveloError(
                         ErrorCode.DATA_COVERAGE_INSUFFICIENT,
                         "Held instrument has no raw valuation price",
                     )
-                equity += position.quantity * _POSITIVE.validate_python(
-                    raw_prices[position.instrument_id]
-                )
+                raw_marks.append((
+                    position, _POSITIVE.validate_python(raw_prices[position.instrument_id]),
+                ))
+            equity = Decimal(self._inventory.mark(
+                str(receivable), [(position.instrument_id, str(price)) for position, price in raw_marks],
+            ))
         return EquityPoint(at=at, equity=equity, currency=self.currency)
 
     def finish(self, at: datetime, *, cancelled=False) -> None:
@@ -675,9 +539,7 @@ class CashEquityAccount:
                 ErrorCode.FUTURE_INFORMATION, "Entitlement needs a known action at its record time"
             )
         with localcontext(Context(prec=96)):
-            quantity = sum(
-                (lot.quantity for lot in self._lots.get(action.instrument_id, ())), Decimal(0)
-            )
+            quantity = self._quantity(action.instrument_id)
         value = fingerprint(action), quantity
         identity = action.instrument_id, action.action_id
         if identity in self._entitlements and self._entitlements[identity] != value:
@@ -708,19 +570,14 @@ class CashEquityAccount:
         with localcontext(Context(prec=96)):
             if action.action_type == "split":
                 assert action.quantity_ratio is not None
-                lots = tuple(
-                    replace(
-                        lot,
-                        quantity=_POSITIVE.validate_python(lot.quantity * action.quantity_ratio),
-                    )
-                    for lot in self._lots.get(key, ())
-                )
-                if any(lot.quantity != lot.quantity.to_integral_value() for lot in lots):
+                update = self._inventory.prepare_split(key, str(action.quantity_ratio))
+                if update is None:
                     raise TiveloError(
                         ErrorCode.UNSUPPORTED_CAPABILITY,
                         "Fractional split entitlements need a cash-in-lieu policy",
                     )
-                original = sum((lot.quantity for lot in self._lots.get(key, ())), Decimal(0))
+                original = self._quantity(key)
+                delta = Decimal(update.quantity_delta)
                 if action.record_at is not None and self._entitlements.get(identity) != (
                     digest,
                     original,
@@ -729,7 +586,6 @@ class CashEquityAccount:
                         ErrorCode.DATA_COVERAGE_INSUFFICIENT,
                         "Split entitlement differs from current ownership",
                     )
-                delta = sum((lot.quantity for lot in lots), Decimal(0)) - original
                 entry = LedgerEntry(
                     entry_id=f"ledger:{len(self._ledger) + 1}",
                     at=at,
@@ -740,7 +596,7 @@ class CashEquityAccount:
                     cash_delta="0",
                     quantity_delta=delta,
                 )
-                self._lots[key] = lots
+                self._inventory.commit(update)
             elif action.action_type == "cash_dividend":
                 if (
                     self.dividend_treatment != "gross_before_personal_tax"
@@ -816,7 +672,7 @@ class CashEquityAccount:
             receivable_delta=amount.copy_negate(),
         )
         self._ledger.append(entry)
-        self._cash = cash
+        self._inventory.cash = str(cash)
         self._receivables.pop(identity)
         self._paid.add(identity)
         if self._continuous_orders and amount:

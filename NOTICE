@@ -10,3 +10,5 @@ Material reused from tick-stock-panel under the MIT License remains available
 under that license. See LICENSE-MIT for the original copyright and permission
 notice. Existing MIT rights in that material and in prior MIT releases continue
 to apply.
+
+The native module links num-bigint under MIT. See LICENSE-NUM-BIGINT.

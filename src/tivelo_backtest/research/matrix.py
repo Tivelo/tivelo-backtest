@@ -11,6 +11,8 @@ import numpy as np
 import polars as pl
 from tivelo_contracts.errors import ErrorCode, TiveloError
 
+from .. import _rust_match
+
 from .minute_trigger import build_minute_exit_reference
 
 # Legacy payload identifier; no dynamic projection implementation lives here.
@@ -153,7 +155,7 @@ class SignalMatrix:
 
 @dataclass(frozen=True)
 class MarketMatrix:
-    """Execution matrix consumed by the Python matcher and future Numba kernel."""
+    """Prepared execution matrix shared by strategy adapters and the native matcher."""
 
     timestamps: np.ndarray
     timestamp_labels: tuple[str, ...]
@@ -209,7 +211,13 @@ def build_market_data_matrix(
     if panel.is_empty():
         raise ValueError("cannot build MarketDataMatrix from an empty panel")
 
-    timestamp_col, unique_timestamps, symbol_values, time_id, asset_id = _encode_axes(panel)
+    return _build_market_data_matrix(
+        panel, _encode_axes(panel), field_columns, price_limit_provider,
+    )
+
+
+def _build_market_data_matrix(panel, axes, field_columns, price_limit_provider) -> MarketDataMatrix:
+    timestamp_col, unique_timestamps, symbol_values, time_id, asset_id = axes
     shape = (len(unique_timestamps), len(symbol_values))
 
     def float_matrix(
@@ -566,10 +574,13 @@ def encode_panel_matrix(
 
     score/entry/exit 掩码随参数组变化, 不在编码内 — 见
     build_market_matrix_from_encoding。"""
-    market = build_market_data_matrix(
-        panel, field_columns={"ma5", "ma10", "ma20", LEGACY_PRICE_SCALE} & set(panel.columns)
+    if panel.is_empty():
+        raise ValueError("cannot build MarketDataMatrix from an empty panel")
+    axes = _encode_axes(panel)
+    market = _build_market_data_matrix(
+        panel, axes, {"ma5", "ma10", "ma20", LEGACY_PRICE_SCALE} & set(panel.columns), None,
     )
-    _, _, _, time_id, asset_id = _encode_axes(panel)
+    _, _, _, time_id, asset_id = axes
     shape = market.shape
     entry_codes, normalized_entry_ids = _signal_code_matrix(
         panel,
@@ -724,10 +735,13 @@ def _encode_axes(
     unique_symbols = symbol_series.unique().sort()
     row_timestamps = timestamp_series.to_numpy()
     timestamp_values = unique_timestamps.to_numpy()
-    row_symbols = symbol_series.to_numpy()
+    if symbol_series.null_count():
+        raise ValueError("MarketDataMatrix requires a symbol on each row")
     symbol_values = unique_symbols.to_numpy()
     time_id = np.searchsorted(timestamp_values, row_timestamps).astype(np.int32)
-    asset_id = np.searchsorted(symbol_values, row_symbols).astype(np.int32)
+    # Enum preserves the sorted symbol dictionary and exposes its integer codes.
+    asset_id = symbol_series.cast(pl.Enum(unique_symbols.to_list())).to_physical().to_numpy()
+    asset_id = asset_id.astype(np.int32, copy=False)
     keys = time_id.astype(np.int64) * len(symbol_values) + asset_id
     if np.unique(keys).size != len(panel):
         raise ValueError("MarketDataMatrix requires unique timestamp/symbol rows")
@@ -784,17 +798,9 @@ def _tradable_matrix(
     close: np.ndarray,
     volume: np.ndarray,
 ) -> np.ndarray:
-    present = _present_matrix(open_, high, low, close, volume)
-    valid_ohlc = present & ((open_ > 0) | (high > 0) | (low > 0) | (close > 0))
-    max_price = np.array(open_, dtype=np.float32, copy=True)
-    min_price = np.array(open_, dtype=np.float32, copy=True)
-    for values in (high, low, close):
-        np.fmax(max_price, values, out=max_price)
-        np.fmin(min_price, values, out=min_price)
-    spread = max_price - min_price
-    tolerance = np.maximum(np.abs(close) * np.float32(1e-4), np.float32(0.01))
-    suspended_zero_volume = ((volume <= 0) | np.isnan(volume)) & (spread <= tolerance)
-    return (valid_ohlc & ~suspended_zero_volume).astype(np.uint8)
+    return _rust_match.tradable_bars(
+        *(np.ascontiguousarray(col, dtype=np.float32) for col in (open_, high, low, close, volume)),
+    )
 
 
 def _present_matrix(
@@ -851,25 +857,12 @@ def _delay_signal_matrix(
     present: np.ndarray,
     delay_bars: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    shape = raw.shape
-    output = np.zeros(shape, dtype=np.uint8)
-    signal_time = np.full(shape, -1, dtype=np.int32)
-    signal_code = np.full(shape, -1, dtype=np.int16)
-    for asset_id in range(shape[1]):
-        rows = np.flatnonzero(present[:, asset_id])
-        if len(rows) <= delay_bars:
-            continue
-        source_rows = rows[: len(rows) - delay_bars] if delay_bars else rows
-        target_rows = rows[delay_bars:] if delay_bars else rows
-        active = raw[source_rows, asset_id] != 0
-        if not active.any():
-            continue
-        sources = source_rows[active]
-        targets = target_rows[active]
-        output[targets, asset_id] = 1
-        signal_time[targets, asset_id] = sources.astype(np.int32)
-        signal_code[targets, asset_id] = codes[sources, asset_id]
-    return output, signal_time, signal_code
+    return _rust_match.delay_signals(
+        np.ascontiguousarray(raw, dtype=np.uint8),
+        np.ascontiguousarray(codes, dtype=np.int16),
+        np.ascontiguousarray(present, dtype=np.uint8),
+        delay_bars,
+    )
 
 
 def _coerce_array(

@@ -2,57 +2,50 @@
 
 from __future__ import annotations
 
-import logging
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
-from importlib import import_module
+from functools import partial
+from operator import itemgetter
+from types import SimpleNamespace
 from typing import Literal
 
 import numpy as np
 import polars as pl
 
+from .. import _rust_match
 from ..research.matrix import MarketMatrix, build_market_matrix
-
-logger = logging.getLogger(__name__)
-
-try:
-    _rust_match = import_module("tivelo_backtest._rust_match")
-except ModuleNotFoundError as error:
-    if error.name != "tivelo_backtest._rust_match":
-        raise
-    _rust_match = None
-
-_ENTRY_REJECTIONS = (
-    "buy_suspended",
-    "buy_invalid_price",
-    "buy_limit_up",
-    "buy_score_filter",
-    "buy_same_day_reentry",
-    "buy_no_slot",
-)
+from .panel_execution import PanelRows, prepare_panel
 
 
-def _native_matrix_layout(
-    shape: tuple[int, int], arrays: tuple[np.ndarray, ...], dtype: type,
-) -> bool:
-    return all(
-        array.shape == shape
-        and array.dtype == dtype
-        and array.flags.c_contiguous
-        and array.flags.aligned
-        and not array.flags.writeable
-        for array in arrays
-    )
-
-
+# Compatibility helpers imported by the TSP host.
 def _matrix_entry_score(matrix: MarketMatrix, time_id: int, asset_id: int) -> float:
     source_time = int(matrix.entry_signal_time[time_id, asset_id])
     if source_time < 0:
         return 0.0
     return float(matrix.score[source_time, asset_id])
+
+
+def _resolve_signal_id(panel: pl.DataFrame, idx: int, signal_ids: list[str] | None) -> str | None:
+    """在触发行 idx 上, 从候选信号里找出 panel 列为 True 的那个, 返回其列名。
+
+    多个信号同时为 True 时返回第一个匹配的 (信号 OR 关系, 回测只记录其一即可)。
+    signal_ids 元素可能带 signal_/csg_ 前缀, 也可能是裸名 (如 "ma_golden_5_20")。
+    """
+    if not signal_ids:
+        return None
+    for sid in signal_ids:
+        col = sid if (sid.startswith("signal_") or sid.startswith("csg_")) else f"signal_{sid}"
+        if col not in panel.columns:
+            continue
+        try:
+            if bool(panel[col][idx]):
+                return col
+        except (IndexError, TypeError):
+            continue
+    return None
 
 
 def _apply_position_policy(
@@ -222,26 +215,6 @@ class SimulationOptions:
     include_return_distribution: bool = True
 
 
-def _resolve_signal_id(panel: pl.DataFrame, idx: int, signal_ids: list[str] | None) -> str | None:
-    """在触发行 idx 上, 从候选信号里找出 panel 列为 True 的那个, 返回其列名。
-
-    多个信号同时为 True 时返回第一个匹配的 (信号 OR 关系, 回测只记录其一即可)。
-    signal_ids 元素可能带 signal_/csg_ 前缀, 也可能是裸名 (如 "ma_golden_5_20")。
-    """
-    if not signal_ids:
-        return None
-    for sid in signal_ids:
-        col = sid if (sid.startswith("signal_") or sid.startswith("csg_")) else f"signal_{sid}"
-        if col not in panel.columns:
-            continue
-        try:
-            if bool(panel[col][idx]):
-                return col
-        except (IndexError, TypeError):
-            continue
-    return None
-
-
 class LegacySimulator:
     """Compatibility execution; no application settings, registry or data repository."""
 
@@ -262,7 +235,7 @@ class LegacySimulator:
         entry_signal_ids: list[str] | None = None,
         exit_signal_ids: list[str] | None = None,
     ) -> SimResult:
-        """纯 NumPy 撮合模拟 — 逐 symbol 状态机。"""
+        """Run the original per-symbol policy using native matching."""
         if panel.is_empty():
             return self._empty_result()
 
@@ -281,99 +254,31 @@ class LegacySimulator:
         if not ent.any():
             return self._empty_result()
 
-        # 成交口径: entry/exit 可分别配置 close_t (信号当日收盘) 或 open_t+1 (次日开盘)。
-        # open_t+1 时信号右移 1 天 (用前一根的信号 + 当根的 open 成交)。
-        open_prices = panel["open"].to_numpy()
-        close_prices = panel["close"].to_numpy()
-
-        # 同一 symbol 内相邻行掩码, 跨 symbol 边界不允许 shift (避免错配)。
-        same_prev_symbol = np.zeros(n, dtype=bool)
-        same_prev_symbol[1:] = panel_symbols[1:] == panel_symbols[:-1]
-
-        entry_prices = open_prices if config.entry_fill == "open_t+1" else close_prices
-        exit_prices = open_prices if config.exit_fill == "open_t+1" else close_prices
-
-        if config.entry_fill == "open_t+1":
-            ent_s = np.zeros(n, dtype=bool)
-            ent_s[1:] = ent[:-1] & same_prev_symbol
-            ent = ent_s
-        if config.exit_fill == "open_t+1":
-            ext_s = np.zeros(n, dtype=bool)
-            ext_s[1:] = ext[:-1] & same_prev_symbol
-            ext = ext_s
-
-        # 逐 symbol 撮合
-        trades: list[TradeRecord] = []
-        unique_symbols = np.unique(panel_symbols)
-
-        for sym in unique_symbols:
-            mask = panel_symbols == sym
-            sym_ent = ent[mask]
-            sym_ext = ext[mask]
-            sym_entry_prices = entry_prices[mask]
-            sym_exit_prices = exit_prices[mask]
-            sym_close = close_prices[mask]
-            sym_dates = panel_dates[mask]
-
-            holding = False
-            entry_idx = -1
-            entry_price = 0.0
-            hold_days = 0
-
-            for i in range(len(sym_ent)):
-                if not holding:
-                    if sym_ent[i]:
-                        holding = True
-                        entry_idx = i
-                        entry_price = float(sym_entry_prices[i])
-                        hold_days = 0
-                else:
-                    hold_days += 1
-                    exit_triggered = False
-                    exit_reason = ""
-
-                    # 止损 — 用当日 close 检测 (优先级最高)
-                    if config.stop_loss_pct is not None:
-                        pnl = (float(sym_close[i]) - entry_price) / entry_price
-                        if pnl <= -abs(config.stop_loss_pct):
-                            exit_triggered = True
-                            exit_reason = "stop_loss"
-
-                    # 信号退出 (优先于 max_hold: 卖点信号是策略主动离场)
-                    if not exit_triggered and sym_ext[i]:
-                        exit_triggered = True
-                        exit_reason = "signal"
-
-                    # 最大持仓天数 (兜底: 无信号/未止损时强制平仓)
-                    if not exit_triggered and config.max_hold_days is not None:
-                        if hold_days >= config.max_hold_days:
-                            exit_triggered = True
-                            exit_reason = "max_hold"
-
-                    if exit_triggered:
-                        exit_price = float(sym_exit_prices[i])
-                        pnl_pct = (
-                            (exit_price - entry_price) / entry_price if entry_price > 0 else 0.0
-                        )
-                        fee_cost = config.buy_cost_pct() + config.sell_cost_pct()
-                        pnl_pct -= fee_cost
-
-                        e_date = sym_dates[entry_idx]
-                        x_date = sym_dates[i]
-                        trades.append(
-                            TradeRecord(
-                                symbol=str(sym),
-                                entry_date=e_date.item() if hasattr(e_date, "item") else e_date,
-                                exit_date=x_date.item() if hasattr(x_date, "item") else x_date,
-                                entry_price=round(entry_price, 4),
-                                exit_price=round(exit_price, 4),
-                                pnl_pct=round(pnl_pct, 6),
-                                duration=int(hold_days),
-                                exit_reason=exit_reason,
-                            )
-                        )
-                        holding = False
-
+        symbols, index = np.unique(panel_symbols, return_inverse=True)
+        fills = _rust_match.execute_simple_panel(
+            (
+                np.require(panel["open"].to_numpy(), dtype=np.float64, requirements="A"),
+                np.require(panel["close"].to_numpy(), dtype=np.float64, requirements="A"),
+            ),
+            (ent.astype(np.uint8), ext.astype(np.uint8)),
+            index.astype(np.uintp, copy=False),
+            len(symbols),
+            (config.entry_fill == "open_t+1", config.exit_fill == "open_t+1"),
+            (config.stop_loss_pct, config.max_hold_days, config.buy_cost_pct() + config.sell_cost_pct()),
+        )
+        trades = []
+        for asset, entry_row, exit_row, entry_price, exit_price, pnl, duration, reason in fills:
+            entered, exited = panel_dates[entry_row], panel_dates[exit_row]
+            trades.append(TradeRecord(
+                symbol=str(symbols[asset]),
+                entry_date=entered.item() if hasattr(entered, "item") else entered,
+                exit_date=exited.item() if hasattr(exited, "item") else exited,
+                entry_price=round(entry_price, 4),
+                exit_price=round(exit_price, 4),
+                pnl_pct=round(pnl, 6),
+                duration=duration,
+                exit_reason=reason,
+            ))
         # 净值曲线: 按出场日期归集收益
         all_dates_sorted = np.sort(np.unique(panel_dates))
         equity_curve, drawdown_curve = self._build_curves(
@@ -443,6 +348,199 @@ class LegacySimulator:
             return base
         return np.where(np.isfinite(matrix.entry_price), matrix.entry_price, base)
 
+    def _run_native_matrix(
+        self,
+        matrix: MarketMatrix,
+        config: MatcherConfig,
+        progress_cb: Callable[[dict], None] | None,
+        cancel_event: threading.Event | None,
+        options: SimulationOptions,
+        *,
+        raw_candidates: int | None = None,
+        panel: PanelRows | None = None,
+    ) -> SimResult:
+        dates = tuple(label[:10] for label in matrix.timestamp_labels)
+        minutes = {}
+        if config.minute_fill:
+            times, assets = np.nonzero(matrix.entry | matrix.exit)
+            if panel is None:
+                trigger_dates = {dates[t] for t in times}
+                symbols = {matrix.symbols[a] for a in assets}
+                asset_type = config.asset_type
+            else:
+                trigger_dates = {dates[panel.dates[row]] for row in assets}
+                symbols = {str(matrix.symbols[panel.assets[row]]) for row in assets}
+                asset_type = (
+                    "etf" if raw_candidates is None and all(
+                        symbol.startswith("5") and symbol.endswith(".SH")
+                        for symbol in list(symbols)[:5]
+                    ) else "stock"
+                )
+            if trigger_dates and symbols:
+                minutes = {
+                    key: rows
+                    for key, rows in self._minute_data(list(symbols), trigger_dates, asset_type).items()
+                    if rows is not None and len(rows) > 0
+                }
+
+        def minute_price(day, asset, cell, kind):
+            rows = minutes.get((matrix.symbols[asset], dates[day]))
+            if rows is None:
+                return None
+            if panel is None:
+                scale = matrix.scale_at(day, asset)
+                reference = float(matrix.reference_price[day, asset]) / scale
+            else:
+                scale = 1.0
+                # The independent compatibility API used a NumPy row index
+                # for entry lookups, which Polars 1.44 did not resolve.
+                reference = (
+                    float("nan") if raw_candidates is not None and kind == "buy"
+                    else float(matrix.reference_price[0, cell])
+                )
+            reference = reference if np.isfinite(reference) and reference > 0 else None
+            fill = (
+                self._resolve_minute_exit_trigger(rows, reference)
+                if kind == "trigger"
+                else self._resolve_minute_fill(rows, reference, kind)
+            )
+            return None if fill is None else fill * scale
+
+        def trade(payload):
+            (asset, entry, exit_, signal_entry, signal_exit, entry_code, exit_code, cell), values, flags = payload
+            (entry_price, exit_price, pnl, shares, lots, weight, cost, proceeds, gain, score) = values
+            reason, duration, blocked = flags
+            entry_ids, exit_ids = matrix.entry_signal_ids, matrix.exit_signal_ids
+            return TradeRecord(
+                symbol=matrix.symbols[asset] if panel is None else str(matrix.symbols[asset]),
+                name=matrix.names[asset] if panel is None else str(panel.names[cell] or ""),
+                entry_date=dates[entry],
+                exit_date=dates[exit_],
+                entry_price=round(entry_price, 4),
+                exit_price=round(exit_price, 4),
+                pnl_pct=round(pnl, 6),
+                duration=duration,
+                exit_reason=reason,
+                shares=round(shares, 4),
+                lots=round(lots, 2),
+                position_pct=round(weight, 6),
+                entry_value=round(cost, 2),
+                exit_value=round(proceeds, 2),
+                pnl_amount=round(gain, 2),
+                entry_score=round(score, 2),
+                entry_signal_date=dates[signal_entry],
+                exit_signal_date=dates[signal_exit],
+                blocked_exit_days=blocked,
+                entry_signal_id=entry_ids[entry_code] if 0 <= entry_code < len(entry_ids) else None,
+                exit_signal_id=exit_ids[exit_code] if 0 <= exit_code < len(exit_ids) else None,
+            )
+
+        def progress(done, total, day, equity):
+            try:
+                progress_cb({
+                    "day": done, "total": total, "date": dates[day],
+                    "equity": 0 if raw_candidates is not None else equity,
+                })
+            except Exception:
+                pass
+
+        def policy(day, selected, history, cash, equity, peak, count):
+            candidates = [(str(matrix.symbols[a]), score) for a, _, score in selected]
+            recent_returns = {}
+            for (asset, cell, _), (symbol, _) in zip(selected, candidates, strict=True):
+                if panel is None:
+                    source = int(matrix.entry_signal_time[day, asset])
+                    source = day if source < 0 else source
+                    closes = matrix.close[max(0, source - 59) : source + 1, asset].astype(np.float64)
+                else:
+                    source = cell - int(config.entry_fill == "open_t+1")
+                    closes = panel.closes[max(int(panel.first_row[asset]), source - 59) : source + 1]
+                finite = closes[np.isfinite(closes)]
+                if finite.size >= 2:
+                    recent_returns[symbol] = np.diff(finite) / finite[:-1]
+            counts = {}
+            weights, scale = _apply_position_policy(
+                config, candidates, recent_returns, [trade(row) for row in history],
+                cash, equity, peak, count, counts,
+            )
+            return weights.tolist(), scale, counts.get("position_policy_fallback", 0)
+
+        use_policy = config.position_sizing == "policy" and config.position_policy_compute is not None
+        hooks = SimpleNamespace(
+            cancelled=cancel_event.is_set if cancel_event is not None else None,
+            progress=progress if progress_cb is not None else None,
+            minute_price=minute_price if minutes else None,
+            policy=policy if use_policy else None,
+            rank=partial(sorted, key=itemgetter(2), reverse=True),
+        )
+        # The fast path borrows contiguous float32/float64 arrays in place.
+        # Normalize only externally constructed matrices with different layouts.
+        fields = {}
+        for name in ("open", "high", "low", "close", "score", "entry_price", "price_scale"):
+            array = getattr(matrix, name)
+            if array is not None:
+                dtype = array.dtype if array.dtype in (np.dtype("f4"), np.dtype("f8")) else np.float64
+                normalized = np.require(array, dtype=dtype, requirements=("C", "A"))
+                if normalized is not array:
+                    fields[name] = normalized
+        for names, dtype in (
+            (("entry", "exit", "tradable", "limit_up_locked", "limit_down_locked"), np.uint8),
+            (("entry_signal_time", "exit_signal_time"), np.int32),
+            (("entry_signal_code", "exit_signal_code"), np.int16),
+        ):
+            for name in names:
+                array = getattr(matrix, name)
+                normalized = np.require(array, dtype=dtype, requirements=("C", "A"))
+                if normalized is not array:
+                    fields[name] = normalized
+
+        working = replace(matrix, **fields) if fields else matrix
+        limits = (
+            (max(int(config.max_positions), 0), min(max(float(config.max_exposure_pct), 0.0), 1.0))
+            if raw_candidates is None else (0, 0.0)
+        )
+        output = _rust_match.execute_matrix(
+            working, config, hooks, limits,
+            None if raw_candidates is None else max(raw_candidates, 0),
+            None if panel is None else (panel.dates, panel.assets, len(matrix.symbols)),
+        )
+        trades = [trade(row) for row in output["trades"]]
+        if raw_candidates is not None:
+            result = self._calc_independent_candidate_result(
+                trades, raw_candidates, output["counts"], options=options,
+            )
+        else:
+            curve = output["curve"]
+            values = [point[0] for point in curve]
+            exposures = [point[3] for point in curve]
+            statistics_started = time.perf_counter()
+            stats = self._calc_portfolio_stats_from_values(
+                values, exposures, trades, config.initial_capital,
+                include_monte_carlo=options.include_monte_carlo,
+            )
+            if panel is None:
+                stats["statistics_ms"] = round((time.perf_counter() - statistics_started) * 1000, 1)
+            stats["execution"] = output["counts"]
+            stats["pending_exit_positions"] = output["pending"]
+            stats["terminal_settlement_count"] = output["settled"]
+            result = SimResult(
+                equity_curve=[
+                    {"date": dates[day], "value": value, "cash": cash,
+                     "positions": count, "exposure": exposure}
+                    for day, (value, cash, count, exposure, _) in enumerate(curve)
+                ] if options.include_curves else [],
+                drawdown_curve=[
+                    {"date": dates[day], "value": point[4]} for day, point in enumerate(curve)
+                ] if options.include_curves else [],
+                trades=trades if options.include_trades else [],
+                per_symbol_stats=self._calc_per_symbol(trades) if options.include_per_symbol_stats else [],
+                stats=stats,
+            )
+        if panel is None:
+            result.stats["market_matrix_shape"] = list(matrix.shape)
+            result.stats["market_matrix_bytes"] = matrix.nbytes
+        return result
+
     def _simulate_independent_matrix(
         self,
         matrix: MarketMatrix,
@@ -452,408 +550,10 @@ class LegacySimulator:
         cancel_event: threading.Event | None,
         options: SimulationOptions | None = None,
     ) -> SimResult:
-        options = options or SimulationOptions()
-        entry_prices = self._resolve_entry_prices(matrix, config)
-        exit_prices = matrix.open if config.exit_fill == "open_t+1" else matrix.close
-        buy_cost_pct = config.buy_cost_pct()
-        sell_cost_pct = config.sell_cost_pct()
-        trades: list[TradeRecord] = []
-        execution_stats = {
-            "buy_invalid_price": 0,
-            "buy_suspended": 0,
-            "buy_limit_up": 0,
-            "buy_score_filter": 0,
-            "buy_no_next_bar": max(raw_candidates - int(matrix.entry.sum()), 0),
-            "sell_invalid_price": 0,
-            "sell_suspended": 0,
-            "sell_limit_down": 0,
-            "sell_no_future": 0,
-            "pending_exit": 0,
-        }
-
-        minute_cache: dict = {}
-        if config.minute_fill:
-            trigger_times, trigger_assets = np.nonzero(matrix.entry | matrix.exit)
-            dates = {matrix.timestamp_labels[int(t)][:10] for t in trigger_times}
-            symbols = {matrix.symbols[int(a)] for a in trigger_assets}
-            if dates and symbols:
-                loaded = self._minute_data(list(symbols), dates, config.asset_type)
-                minute_cache = {
-                    key: value
-                    for key, value in loaded.items()
-                    if value is not None and len(value) > 0
-                }
-
-        def _count(key: str) -> None:
-            execution_stats[key] = execution_stats.get(key, 0) + 1
-
-        def _valid_price(value) -> bool:
-            return bool(np.isfinite(value) and value > 0)
-
-        def _present(time_id: int, asset_id: int) -> bool:
-            return bool(
-                np.isfinite(
-                    [
-                        matrix.open[time_id, asset_id],
-                        matrix.high[time_id, asset_id],
-                        matrix.low[time_id, asset_id],
-                        matrix.close[time_id, asset_id],
-                    ]
-                ).any()
-            )
-
-        def _signal_id(code: int, ids: tuple[str, ...]) -> str | None:
-            return ids[code] if 0 <= code < len(ids) else None
-
-        def _signal_date(signal_time: int, fallback: str) -> str:
-            return matrix.timestamp_labels[signal_time][:10] if signal_time >= 0 else fallback
-
-        def _refill(time_id: int, asset_id: int, side: str, daily_price: float) -> float:
-            if not config.minute_fill or not minute_cache:
-                return daily_price
-            rows = minute_cache.get(
-                (matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10])
-            )
-            if rows is None:
-                return daily_price
-            scale = matrix.scale_at(time_id, asset_id)
-            reference = float(matrix.reference_price[time_id, asset_id]) / scale
-            precise = self._resolve_minute_fill(
-                rows,
-                reference if _valid_price(reference) else None,
-                side,
-            )
-            return precise * scale if precise is not None else daily_price
-
-        def _minute_trigger_price(time_id: int, asset_id: int) -> float | None:
-            if not config.minute_fill or not minute_cache:
-                return None
-            rows = minute_cache.get(
-                (matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10])
-            )
-            if rows is None:
-                return None
-            scale = matrix.scale_at(time_id, asset_id)
-            reference = float(matrix.reference_price[time_id, asset_id]) / scale
-            trigger = self._resolve_minute_exit_trigger(
-                rows,
-                reference if _valid_price(reference) else None,
-            )
-            return trigger * scale if trigger is not None else None
-
-        def _one_price_limit(time_id: int, asset_id: int, direction: str) -> bool:
-            if not matrix.tradable[time_id, asset_id]:
-                return False
-            prices = [
-                float(matrix.open[time_id, asset_id]),
-                float(matrix.high[time_id, asset_id]),
-                float(matrix.low[time_id, asset_id]),
-                float(matrix.close[time_id, asset_id]),
-            ]
-            if not all(_valid_price(value) for value in prices):
-                return False
-            same = max(prices) - min(prices) <= max(
-                abs(prices[3]) * 1e-4, 0.01 * matrix.scale_at(time_id, asset_id)
-            )
-            flags = matrix.limit_up_locked if direction == "up" else matrix.limit_down_locked
-            return bool(flags[time_id, asset_id]) and same
-
-        def _intraday_entry(time_id: int, asset_id: int) -> bool:
-            """该格建仓是否发生在盘中: 分钟策略的逐格价格覆盖 (entry_price) 有限,
-            或 minute_fill 细化可用。粗粒度: 只要有分钟数据即视为盘中 — 方向保守
-            (多计入峰值 → 早退出), 不会像漏计那样高估收益。"""
-            if matrix.entry_price is not None and bool(
-                np.isfinite(matrix.entry_price[time_id, asset_id])
-            ):
-                return True
-            return config.minute_fill and bool(minute_cache)
-
-        def _can_buy(time_id: int, asset_id: int) -> tuple[bool, str]:
-            if not matrix.tradable[time_id, asset_id]:
-                return False, "buy_suspended"
-            if not _valid_price(entry_prices[time_id, asset_id]):
-                return False, "buy_invalid_price"
-            if config.entry_fill == "close_t" and bool(matrix.limit_up_locked[time_id, asset_id]):
-                # close_t 按信号日收盘价成交: 收盘封板(含一字)在收盘价的买队排队
-                # 现实中排不进, 一律拦截 — 旧实现只拦一字板, 尾盘封板股按涨停价
-                # "成交"导致回测收益虚高。open_t+1 按次日开盘成交, 不受此限。
-                return False, "buy_limit_up"
-            if _one_price_limit(time_id, asset_id, "up"):
-                return False, "buy_limit_up"
-            return True, ""
-
-        def _can_sell(time_id: int, asset_id: int, override: float | None) -> tuple[bool, str]:
-            if not matrix.tradable[time_id, asset_id]:
-                return False, "sell_suspended"
-            price = override if override is not None else exit_prices[time_id, asset_id]
-            if not _valid_price(price):
-                return False, "sell_invalid_price"
-            if (
-                override is None
-                and config.exit_fill == "close_t"
-                and bool(matrix.limit_down_locked[time_id, asset_id])
-            ):
-                # close_t 按当日收盘价卖出: 收盘封死跌停(含一字)的卖队排队现实中
-                # 排不出去, 拦截并经 pending_exit 递延到下一可卖日 — 旧实现只拦
-                # 一字跌停, 尾盘封板股按跌停价"卖出"导致亏损被低估(涨停拒买的
-                # 镜像问题)。日内风控线(override)是盘中成交, 不受收盘封板影响。
-                return False, "sell_limit_down"
-            if _one_price_limit(time_id, asset_id, "down"):
-                return False, "sell_limit_down"
-            return True, ""
-
-        def _risk_exit(pos: dict, time_id: int, asset_id: int) -> tuple[str | None, float | None]:
-            if pos.get("pending_exit_reason") or pos["entry_time"] == time_id:
-                return None, None
-            entry_price = float(pos["entry_price"])
-            open_price = float(matrix.open[time_id, asset_id])
-            low_price = float(matrix.low[time_id, asset_id])
-            high_price = float(matrix.high[time_id, asset_id])
-            peak_price = float(pos["max_high"])
-            lines: list[tuple[float, str]] = []
-            if config.stop_loss_pct is not None:
-                lines.append((entry_price * (1 - abs(config.stop_loss_pct)), "stop_loss"))
-            if config.trailing_stop_pct is not None:
-                lines.append((peak_price * (1 - abs(config.trailing_stop_pct)), "trailing_stop"))
-            activate = config.trailing_take_profit_activate_pct
-            drawdown = config.trailing_take_profit_drawdown_pct
-            if activate is not None and drawdown is not None and peak_price > entry_price:
-                if peak_price / entry_price - 1 >= abs(float(activate)):
-                    lines.append((peak_price * (1 - abs(float(drawdown))), "trailing_take_profit"))
-            valid_lines = [(line, reason) for line, reason in lines if _valid_price(line)]
-            if valid_lines:
-                stop_price, reason = max(valid_lines, key=lambda item: item[0])
-                if _valid_price(open_price) and open_price <= stop_price:
-                    return reason, open_price
-                if _valid_price(low_price) and low_price <= stop_price:
-                    return reason, stop_price
-            if config.take_profit_pct is not None:
-                take_profit = entry_price * (1 + abs(float(config.take_profit_pct)))
-                if _valid_price(open_price) and open_price >= take_profit:
-                    return "take_profit", open_price
-                if _valid_price(high_price) and high_price >= take_profit:
-                    return "take_profit", take_profit
-            return None, None
-
-        def _try_close(
-            pos: dict,
-            time_id: int,
-            asset_id: int,
-            reason: str,
-            signal_date: str,
-            override: float | None = None,
-            force: bool = False,
-        ) -> bool:
-            signal_id = (
-                _signal_id(int(matrix.exit_signal_code[time_id, asset_id]), matrix.exit_signal_ids)
-                if reason == "signal"
-                else None
-            )
-            minute_trigger = config.exit_fill == "signal_next_minute" and reason == "signal"
-            if not force and minute_trigger and override is None:
-                if pos.get("pending_exit_next_open"):
-                    open_price = float(matrix.open[time_id, asset_id])
-                    override = open_price if _valid_price(open_price) else None
-                else:
-                    override = _minute_trigger_price(time_id, asset_id)
-                    if override is None:
-                        if not pos.get("pending_exit_reason"):
-                            pos["pending_exit_reason"] = reason
-                            pos["pending_exit_signal_date"] = signal_date
-                            pos["pending_exit_signal_id"] = signal_id
-                            pos["pending_exit_next_open"] = True
-                            _count("pending_exit")
-                        pos["blocked_exit_days"] += 1
-                        _count("sell_minute_trigger_fallback")
-                        return False
-            if force:
-                # 期末强制记录: 已无未来数据可等, 跳过可卖性闸门按末日价格落账
-                ok, blocked = True, ""
-            else:
-                ok, blocked = _can_sell(time_id, asset_id, override)
-            if not ok:
-                if not pos.get("pending_exit_reason"):
-                    pos["pending_exit_reason"] = reason
-                    pos["pending_exit_signal_date"] = signal_date
-                    pos["pending_exit_signal_id"] = signal_id
-                    _count("pending_exit")
-                if minute_trigger:
-                    pos["pending_exit_next_open"] = True
-                pos["blocked_exit_days"] += 1
-                _count(blocked)
-                return False
-            exit_price = (
-                float(override)
-                if override is not None
-                else _refill(time_id, asset_id, "sell", float(exit_prices[time_id, asset_id]))
-            )
-            shares = 100.0
-            entry_scale = matrix.scale_at(pos["entry_time"], asset_id)
-            entry_value = round(shares * (pos["entry_price"] / entry_scale) * (1 + buy_cost_pct), 2)
-            exit_value = round((shares / entry_scale) * exit_price * (1 - sell_cost_pct), 2)
-            pnl_amount = round(exit_value - entry_value, 2)
-            trades.append(
-                TradeRecord(
-                    symbol=matrix.symbols[asset_id],
-                    name=matrix.names[asset_id],
-                    entry_date=pos["entry_date"],
-                    exit_date=matrix.timestamp_labels[time_id][:10],
-                    entry_price=round(float(pos["entry_price"]) / entry_scale, 4),
-                    exit_price=round(exit_price / matrix.scale_at(time_id, asset_id), 4),
-                    pnl_pct=round(float(pnl_amount / entry_value), 6) if entry_value > 0 else 0.0,
-                    duration=int(pos["hold_days"]),
-                    exit_reason=reason,
-                    shares=shares,
-                    lots=1.0,
-                    entry_value=round(float(entry_value), 2),
-                    exit_value=round(float(exit_value), 2),
-                    pnl_amount=round(float(pnl_amount), 2),
-                    entry_score=round(float(pos["entry_score"]), 2),
-                    entry_signal_date=pos["entry_signal_date"],
-                    exit_signal_date=signal_date,
-                    blocked_exit_days=int(pos["blocked_exit_days"]),
-                    entry_signal_id=pos["entry_signal_id"],
-                    exit_signal_id=(pos.get("pending_exit_signal_id") or signal_id)
-                    if reason == "signal"
-                    else None,
-                )
-            )
-            return True
-
-        entry_times, entry_assets = np.nonzero(matrix.entry)
-        order = np.lexsort((entry_times, entry_assets))
-        bar_index = None
-        prices = (matrix.open, matrix.high, matrix.low, matrix.close)
-        if (
-            _rust_match is not None
-            and not config.minute_fill
-            and order.size > 0
-            and matrix.entry.shape == matrix.shape
-            and _native_matrix_layout(matrix.shape, prices, np.float32)
-            and (cancel_event is None or not cancel_event.is_set())
-        ):
-            bar_index = _rust_match.present_bar_index(matrix, np.unique(entry_assets).tolist())
-        for seq, order_pos in enumerate(order, start=1):
-            time_id = int(entry_times[order_pos])
-            asset_id = int(entry_assets[order_pos])
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            if progress_cb is not None and (seq == 1 or seq % 500 == 0):
-                try:
-                    progress_cb(
-                        {
-                            "day": seq,
-                            "total": len(order),
-                            "date": matrix.timestamp_labels[time_id][:10],
-                            "equity": 0,
-                        }
-                    )
-                except Exception:
-                    pass
-            ok, blocked = _can_buy(time_id, asset_id)
-            if not ok:
-                _count(blocked)
-                continue
-            score = _matrix_entry_score(matrix, time_id, asset_id)
-            if config.score_min is not None and score < config.score_min:
-                _count("buy_score_filter")
-                continue
-            if config.score_max is not None and score > config.score_max:
-                _count("buy_score_filter")
-                continue
-            if bar_index is None:
-                future_times = [
-                    future
-                    for future in range(time_id + 1, matrix.shape[0])
-                    if _present(future, asset_id)
-                ]
-            else:
-                offsets, rows = bar_index
-                bars = rows[offsets[asset_id] : offsets[asset_id + 1]]
-                future_times = bars[bars.searchsorted(time_id, side="right") :]
-            if len(future_times) == 0:
-                _count("sell_no_future")
-                continue
-            last_time = int(future_times[-1])
-            entry_price = _refill(time_id, asset_id, "buy", float(entry_prices[time_id, asset_id]))
-            entry_date = matrix.timestamp_labels[time_id][:10]
-            pos = {
-                "entry_time": time_id,
-                "entry_date": entry_date,
-                "entry_signal_date": _signal_date(
-                    int(matrix.entry_signal_time[time_id, asset_id]), entry_date
-                ),
-                "entry_signal_id": _signal_id(
-                    int(matrix.entry_signal_code[time_id, asset_id]), matrix.entry_signal_ids
-                ),
-                "entry_price": entry_price,
-                "entry_score": score,
-                "hold_days": 0,
-                # close_t 且收盘价成交: 当日 high 发生在建仓之前, 不得进入移动止损
-                # 峰值 (峰值虚高会把风控线整体上移、退出提前 — 时间口径错误);
-                # 盘中成交 (分钟策略的 entry_price_override / minute_fill 细化)
-                # 建仓后冲高合法, 仍计入。open 成交同理。
-                "max_high": (
-                    entry_price
-                    if config.entry_fill == "close_t" and not _intraday_entry(time_id, asset_id)
-                    else max(entry_price, float(matrix.high[time_id, asset_id]))
-                ),
-                "pending_exit_reason": None,
-                "pending_exit_signal_date": None,
-                "pending_exit_signal_id": None,
-                "pending_exit_next_open": False,
-                "blocked_exit_days": 0,
-            }
-            closed = False
-            for future_index in future_times:
-                future = int(future_index)
-                pos["hold_days"] += 1
-                date_text = matrix.timestamp_labels[future][:10]
-                reason, override = _risk_exit(pos, future, asset_id)
-                if reason and _try_close(pos, future, asset_id, reason, date_text, override):
-                    closed = True
-                    break
-                reason = None
-                signal_date = date_text
-                if pos.get("pending_exit_reason"):
-                    reason = str(pos["pending_exit_reason"])
-                    signal_date = str(pos.get("pending_exit_signal_date") or date_text)
-                elif matrix.exit[future, asset_id]:
-                    reason = "signal"
-                    signal_date = _signal_date(
-                        int(matrix.exit_signal_time[future, asset_id]), date_text
-                    )
-                elif config.max_hold_days is not None and pos["hold_days"] >= config.max_hold_days:
-                    reason = "max_hold"
-                elif future == last_time:
-                    reason = "end"
-                if reason and _try_close(pos, future, asset_id, reason, signal_date):
-                    closed = True
-                    break
-                high_price = float(matrix.high[future, asset_id])
-                if _valid_price(high_price):
-                    pos["max_high"] = max(float(pos["max_high"]), high_price)
-            if not closed:
-                # 尾部仍被递延(封板/停牌)的持仓不再静默丢弃: 期末已无未来数据
-                # 可等, 按末日价格强制记录平仓, blocked_exit_days>0 保留"曾受阻"。
-                _try_close(
-                    pos,
-                    last_time,
-                    asset_id,
-                    str(pos.get("pending_exit_reason") or "end"),
-                    matrix.timestamp_labels[last_time][:10],
-                    force=True,
-                )
-
-        result = self._calc_independent_candidate_result(
-            trades,
-            raw_candidates,
-            execution_stats,
-            options=options,
+        return self._run_native_matrix(
+            matrix, config, progress_cb, cancel_event, options or SimulationOptions(),
+            raw_candidates=raw_candidates,
         )
-        result.stats["market_matrix_shape"] = list(matrix.shape)
-        result.stats["market_matrix_bytes"] = matrix.nbytes
-        return result
 
     def simulate_independent_market_matrix(
         self,
@@ -889,461 +589,17 @@ class LegacySimulator:
         if panel.is_empty():
             return self._empty_result()
 
-        n = len(panel)
-        panel_dates = panel["date"].to_numpy()
-        panel_symbols = panel["symbol"].to_numpy()
 
-        ent_raw = np.zeros(n, dtype=bool)
-        ext_raw = np.zeros(n, dtype=bool)
-        if entries is not None and len(entries) == n:
-            ent_raw = entries.to_numpy().astype(bool)
-        if exits is not None and len(exits) == n:
-            ext_raw = exits.to_numpy().astype(bool)
-        n_candidates = int(ent_raw.sum())
-        if n_candidates <= 0:
+        # The original independent panel API used NumPy row indices for
+        # entry annotations, which Polars 1.44 did not resolve.
+        prepared = prepare_panel(panel, entries, exits, config, None, exit_signal_ids)
+        if prepared is None:
             return self._empty_result()
-
-        entry_signal_dates = np.array([None] * n, dtype=object)
-        exit_signal_dates = np.array([None] * n, dtype=object)
-        same_prev_symbol = panel_symbols[1:] == panel_symbols[:-1]
-
-        # 建仓口径: close_t 用信号日收盘, open_t+1 右移到次日 open 成交。
-        ent = np.zeros(n, dtype=bool)
-        if config.entry_fill == "open_t+1":
-            ent[1:] = ent_raw[:-1] & same_prev_symbol
-            for idx in np.flatnonzero(ent):
-                entry_signal_dates[idx] = self._date_str(panel_dates[idx - 1])
-        else:
-            ent = ent_raw
-            for idx in np.flatnonzero(ent):
-                entry_signal_dates[idx] = self._date_str(panel_dates[idx])
-
-        # 清仓口径: 独立于建仓, close_t 用信号日收盘, open_t+1 右移到次日 open。
-        ext = np.zeros(n, dtype=bool)
-        if config.exit_fill == "open_t+1":
-            ext[1:] = ext_raw[:-1] & same_prev_symbol
-            for idx in np.flatnonzero(ext):
-                exit_signal_dates[idx] = self._date_str(panel_dates[idx - 1])
-        else:
-            ext = ext_raw
-            for idx in np.flatnonzero(ext):
-                exit_signal_dates[idx] = self._date_str(panel_dates[idx])
-
-        open_prices = panel["open"].to_numpy()
-        high_prices = panel["high"].to_numpy() if "high" in panel.columns else open_prices
-        low_prices = panel["low"].to_numpy()
-        close_prices = panel["close"].to_numpy()
-        # 撮合价: 建仓/清仓各自独立选列。
-        entry_prices = open_prices if config.entry_fill == "open_t+1" else close_prices
-        exit_prices = open_prices if config.exit_fill == "open_t+1" else close_prices
-
-        # ── 分钟K精确成交预加载 (同 simulate_portfolio) ──
-        minute_cache: dict = {}
-        if config.minute_fill:
-            _trigger_dates: set[str] = set()
-            _trigger_symbols: set[str] = set()
-            for _idx in range(n):
-                if ent[_idx] or ext[_idx]:
-                    _trigger_dates.add(self._date_str(panel_dates[_idx]))
-                    _trigger_symbols.add(str(panel_symbols[_idx]))
-            if _trigger_dates and _trigger_symbols:
-                _loaded = self._minute_data(list(_trigger_symbols), _trigger_dates, "stock")
-                for _key, _marr in _loaded.items():
-                    if _marr is not None and len(_marr) > 0:
-                        minute_cache[_key] = _marr
-
-        def _refill_price(idx: int, side: str, daily_price: float) -> float:
-            if not config.minute_fill or not minute_cache:
-                return daily_price
-            _sym = str(panel_symbols[idx])
-            _d = self._date_str(panel_dates[idx])
-            _marr = minute_cache.get((_sym, _d))
-            if _marr is None:
-                return daily_price
-            _ref = None
-            for _col, _win in (("ma5", 5), ("ma10", 10), ("ma20", 20)):
-                if _col in panel.columns:
-                    try:
-                        _fv = float(panel[_col][idx])
-                        if not (_fv > 0 and np.isfinite(_fv)):
-                            continue
-                        # 当日已知纪律 (#388, 与 matrix 路径同口径): enriched maN
-                        # 含当根收盘, 盘中成交不可能知道当日收盘 → 代数剔除;
-                        # close 缺失/非法时退回原均线 (该格本不可交易)。
-                        try:
-                            _cv = float(panel["close"][idx])
-                        except (TypeError, ValueError):
-                            _cv = float("nan")
-                        if _win > 1 and _cv > 0 and np.isfinite(_cv):
-                            _ref = (_win * _fv - _cv) / (_win - 1)
-                        else:
-                            _ref = _fv
-                        break
-                    except (TypeError, ValueError):
-                        pass
-            _precise = self._resolve_minute_fill(_marr, _ref, side)
-            return _precise if _precise is not None else daily_price
-
-        has_volume = "volume" in panel.columns
-        volumes = panel["volume"].fill_null(0).to_numpy() if has_volume else np.ones(n, dtype=float)
-        names = (
-            panel["name"].fill_null("").to_numpy()
-            if "name" in panel.columns
-            else np.array([""] * n)
+        matrix, rows, raw_candidates = prepared
+        return self._run_native_matrix(
+            matrix, config, progress_cb, cancel_event, SimulationOptions(),
+            raw_candidates=raw_candidates, panel=rows,
         )
-        scores = (
-            panel["score"].fill_null(0).to_numpy()
-            if "score" in panel.columns
-            else np.zeros(n, dtype=float)
-        )
-        trade_scores = scores.copy()
-        # 评分跟随建仓口径 shift (评分在买入日生效)。
-        if config.entry_fill == "open_t+1":
-            trade_scores[1:] = np.where(
-                panel_symbols[1:] == panel_symbols[:-1], scores[:-1], trade_scores[1:]
-            )
-        limit_up_flags = (
-            panel["signal_limit_up"].fill_null(False).to_numpy().astype(bool)
-            if "signal_limit_up" in panel.columns
-            else np.zeros(n, dtype=bool)
-        )
-        limit_down_flags = (
-            panel["signal_limit_down"].fill_null(False).to_numpy().astype(bool)
-            if "signal_limit_down" in panel.columns
-            else np.zeros(n, dtype=bool)
-        )
-
-        symbol_rows: dict[str, list[int]] = {}
-        row_pos_in_symbol = np.zeros(n, dtype=int)
-        for i, sym_value in enumerate(panel_symbols):
-            sym = str(sym_value)
-            rows = symbol_rows.setdefault(sym, [])
-            row_pos_in_symbol[i] = len(rows)
-            rows.append(i)
-
-        buy_cost_pct = config.buy_cost_pct()
-        sell_cost_pct = config.sell_cost_pct()
-        score_min = getattr(config, "score_min", None)
-        score_max = getattr(config, "score_max", None)
-        trades: list[TradeRecord] = []
-        execution_stats: dict[str, int] = {
-            "buy_invalid_price": 0,
-            "buy_suspended": 0,
-            "buy_limit_up": 0,
-            "buy_score_filter": 0,
-            "buy_no_next_bar": max(n_candidates - int(ent.sum()), 0),
-            "sell_invalid_price": 0,
-            "sell_suspended": 0,
-            "sell_limit_down": 0,
-            "sell_no_future": 0,
-            "pending_exit": 0,
-        }
-
-        def _count(key: str) -> None:
-            execution_stats[key] = execution_stats.get(key, 0) + 1
-
-        def _valid_price(value) -> bool:
-            try:
-                v = float(value)
-            except (TypeError, ValueError):
-                return False
-            return v > 0 and np.isfinite(v)
-
-        def _is_suspended(idx: int) -> bool:
-            o = float(open_prices[idx])
-            h = float(high_prices[idx])
-            low_price = float(low_prices[idx])
-            c = float(close_prices[idx])
-            valid_bar = any(_valid_price(x) for x in (o, h, low_price, c))
-            if not valid_bar:
-                return True
-            if has_volume and float(volumes[idx] or 0) <= 0:
-                same_price = max(o, h, low_price, c) - min(o, h, low_price, c) <= max(
-                    abs(c) * 1e-4, 0.01
-                )
-                if same_price:
-                    return True
-            return False
-
-        def _is_one_price_limit(idx: int, direction: str) -> bool:
-            if _is_suspended(idx):
-                return False
-            o = float(open_prices[idx])
-            h = float(high_prices[idx])
-            low_price = float(low_prices[idx])
-            c = float(close_prices[idx])
-            if not all(_valid_price(x) for x in (o, h, low_price, c)):
-                return False
-            same_price = max(o, h, low_price, c) - min(o, h, low_price, c) <= max(
-                abs(c) * 1e-4, 0.01
-            )
-            if direction == "up":
-                return bool(limit_up_flags[idx]) and same_price
-            return bool(limit_down_flags[idx]) and same_price
-
-        def _can_buy(idx: int) -> tuple[bool, str]:
-            if _is_suspended(idx):
-                return False, "buy_suspended"
-            if not _valid_price(entry_prices[idx]):
-                return False, "buy_invalid_price"
-            if config.entry_fill == "close_t" and bool(limit_up_flags[idx]):
-                # close_t 按信号日收盘价成交: 收盘封板(含一字)在收盘价的买队排队
-                # 现实中排不进, 一律拦截 — 旧实现只拦一字板, 尾盘封板股按涨停价
-                # "成交"导致回测收益虚高。open_t+1 按次日开盘成交, 不受此限。
-                return False, "buy_limit_up"
-            if _is_one_price_limit(idx, "up"):
-                return False, "buy_limit_up"
-            return True, ""
-
-        def _can_sell(idx: int, exit_price_override: float | None = None) -> tuple[bool, str]:
-            if _is_suspended(idx):
-                return False, "sell_suspended"
-            exit_price = (
-                exit_price_override if exit_price_override is not None else exit_prices[idx]
-            )
-            if not _valid_price(exit_price):
-                return False, "sell_invalid_price"
-            if (
-                exit_price_override is None
-                and config.exit_fill == "close_t"
-                and bool(limit_down_flags[idx])
-            ):
-                # close_t 按当日收盘价卖出: 收盘封死跌停(含一字)的卖队排队现实中
-                # 排不出去, 拦截并经 pending_exit 递延到下一可卖日 — 旧实现只拦
-                # 一字跌停, 尾盘封板股按跌停价"卖出"导致亏损被低估(涨停拒买的
-                # 镜像问题)。日内风控线(override)是盘中成交, 不受收盘封板影响。
-                return False, "sell_limit_down"
-            if _is_one_price_limit(idx, "down"):
-                return False, "sell_limit_down"
-            return True, ""
-
-        def _risk_exit(pos: dict, idx: int) -> tuple[str | None, float | None]:
-            if pos.get("pending_exit_reason") or pos.get("entry_idx") == idx:
-                return None, None
-            entry_price = float(pos["entry_price"])
-            if entry_price <= 0:
-                return None, None
-            open_price = float(open_prices[idx])
-            low_price = float(low_prices[idx])
-            high_price = float(high_prices[idx])
-            peak_price = float(pos.get("max_high", entry_price))
-            risk_lines: list[tuple[float, str]] = []
-
-            if config.stop_loss_pct is not None:
-                risk_lines.append((entry_price * (1 - abs(config.stop_loss_pct)), "stop_loss"))
-            if config.trailing_stop_pct is not None and peak_price > 0:
-                risk_lines.append(
-                    (peak_price * (1 - abs(config.trailing_stop_pct)), "trailing_stop")
-                )
-
-            activate_pct = getattr(config, "trailing_take_profit_activate_pct", None)
-            drawdown_pct = getattr(config, "trailing_take_profit_drawdown_pct", None)
-            if activate_pct is not None and drawdown_pct is not None and peak_price > entry_price:
-                peak_profit = peak_price / entry_price - 1
-                if peak_profit >= abs(float(activate_pct)):
-                    # 回撤止盈触发线: 相对峰值价回撤 drawdown 个点 (纯峰值口径)
-                    risk_lines.append(
-                        (peak_price * (1 - abs(float(drawdown_pct))), "trailing_take_profit")
-                    )
-
-            risk_lines = [(line, reason) for line, reason in risk_lines if _valid_price(line)]
-            # 止损/移损/回撤止盈: 价格跌破风控线触发 (取最高优先级线)
-            if risk_lines:
-                stop_price, reason = max(risk_lines, key=lambda item: item[0])
-                if _valid_price(open_price) and open_price <= stop_price:
-                    return reason, open_price
-                if _valid_price(low_price) and low_price <= stop_price:
-                    return reason, stop_price
-
-            # 固定止盈: 价格涨破止盈线触发
-            tp_pct = getattr(config, "take_profit_pct", None)
-            if tp_pct is not None:
-                tp_line = entry_price * (1 + abs(float(tp_pct)))
-                if _valid_price(tp_line):
-                    # 开盘即超过止盈线 → 以开盘价成交; 否则当日触及高点止盈
-                    if _valid_price(open_price) and open_price >= tp_line:
-                        return "take_profit", open_price
-                    if _valid_price(high_price) and high_price >= tp_line:
-                        return "take_profit", tp_line
-            return None, None
-
-        def _try_close(
-            pos: dict,
-            idx: int,
-            reason: str,
-            signal_date: str,
-            exit_price_override: float | None = None,
-            force: bool = False,
-        ) -> bool:
-            if force:
-                # 期末强制记录: 已无未来数据可等, 跳过可卖性闸门按末日价格落账
-                ok, block_reason = True, ""
-            else:
-                ok, block_reason = _can_sell(idx, exit_price_override)
-            if not ok:
-                if not pos.get("pending_exit_reason"):
-                    pos["pending_exit_reason"] = reason
-                    pos["pending_exit_signal_date"] = signal_date
-                    _count("pending_exit")
-                pos["blocked_exit_days"] = int(pos.get("blocked_exit_days", 0)) + 1
-                _count(block_reason)
-                return False
-
-            if exit_price_override is not None:
-                exit_price = float(exit_price_override)
-            else:
-                exit_price = _refill_price(idx, "sell", float(exit_prices[idx]))
-            shares = 100.0
-            entry_value = round(shares * float(pos["entry_price"]) * (1 + buy_cost_pct), 2)
-            exit_value = round(shares * exit_price * (1 - sell_cost_pct), 2)
-            pnl_amount = round(exit_value - entry_value, 2)
-            pnl_pct = pnl_amount / entry_value if entry_value > 0 else 0.0
-            trades.append(
-                TradeRecord(
-                    symbol=str(pos["symbol"]),
-                    name=str(pos.get("name", "")),
-                    entry_date=pos["entry_date"],
-                    exit_date=self._date_str(panel_dates[idx]),
-                    entry_price=round(float(pos["entry_price"]), 4),
-                    exit_price=round(exit_price, 4),
-                    pnl_pct=round(float(pnl_pct), 6),
-                    duration=int(pos["hold_days"]),
-                    exit_reason=reason,
-                    shares=shares,
-                    lots=1.0,
-                    position_pct=0.0,
-                    entry_value=round(float(entry_value), 2),
-                    exit_value=round(float(exit_value), 2),
-                    pnl_amount=round(float(pnl_amount), 2),
-                    entry_score=round(float(pos["entry_score"]), 2)
-                    if pos.get("entry_score") is not None
-                    else None,
-                    entry_signal_date=pos.get("entry_signal_date"),
-                    exit_signal_date=signal_date,
-                    blocked_exit_days=int(pos.get("blocked_exit_days", 0)),
-                    entry_signal_id=pos.get("entry_signal_id"),
-                    exit_signal_id=_resolve_signal_id(panel, idx, exit_signal_ids)
-                    if reason == "signal"
-                    else None,
-                )
-            )
-            return True
-
-        candidate_indices = np.flatnonzero(ent)
-        for seq, entry_idx in enumerate(candidate_indices, start=1):
-            if cancel_event is not None and cancel_event.is_set():
-                logger.info("全量模拟被用户取消 (第 %d/%d 个候选)", seq, len(candidate_indices))
-                break
-            if progress_cb is not None and (seq == 1 or seq % 500 == 0):
-                try:
-                    progress_cb(
-                        {
-                            "day": seq,
-                            "total": len(candidate_indices),
-                            "date": self._date_str(panel_dates[entry_idx]),
-                            "equity": 0,
-                        }
-                    )
-                except Exception:
-                    pass
-
-            ok, block_reason = _can_buy(entry_idx)
-            if not ok:
-                _count(block_reason)
-                continue
-            score = float(trade_scores[entry_idx] or 0.0)
-            if score_min is not None and score < score_min:
-                _count("buy_score_filter")
-                continue
-            if score_max is not None and score > score_max:
-                _count("buy_score_filter")
-                continue
-
-            sym = str(panel_symbols[entry_idx])
-            rows = symbol_rows.get(sym, [])
-            start_pos = int(row_pos_in_symbol[entry_idx])
-            if start_pos >= len(rows):
-                _count("sell_no_future")
-                continue
-
-            entry_price = _refill_price(entry_idx, "buy", float(entry_prices[entry_idx]))
-            pos = {
-                "symbol": sym,
-                "name": str(names[entry_idx] or ""),
-                "entry_idx": entry_idx,
-                "entry_date": self._date_str(panel_dates[entry_idx]),
-                "entry_signal_date": entry_signal_dates[entry_idx]
-                or self._date_str(panel_dates[entry_idx]),
-                "entry_signal_id": _resolve_signal_id(panel, entry_idx, entry_signal_ids),
-                "entry_price": entry_price,
-                "entry_score": score,
-                "hold_days": 0,
-                # close_t 收盘成交: 当日 high 在建仓前发生, 不进移动止损峰值
-                # (与矩阵独立路径同口径)
-                "max_high": entry_price,
-                "pending_exit_reason": None,
-                "pending_exit_signal_date": None,
-                "blocked_exit_days": 0,
-            }
-            hi = float(high_prices[entry_idx])
-            legacy_intraday_entry = config.minute_fill and bool(minute_cache)
-            if (config.entry_fill != "close_t" or legacy_intraday_entry) and _valid_price(hi):
-                pos["max_high"] = max(float(pos["max_high"]), hi)
-
-            closed = False
-            last_idx = entry_idx
-            for idx in rows[start_pos + 1 :]:
-                last_idx = idx
-                pos["hold_days"] = int(pos["hold_days"]) + 1
-                d_str = self._date_str(panel_dates[idx])
-
-                def _scheduled_reason(pos, idx, rows, d_str) -> tuple[str | None, str]:
-                    if pos.get("pending_exit_reason"):
-                        return str(pos["pending_exit_reason"]), str(
-                            pos.get("pending_exit_signal_date") or d_str
-                        )
-                    # 卖点信号优先于到期: 策略主动离场先于 max_hold 兜底。
-                    if ext[idx]:
-                        return "signal", str(exit_signal_dates[idx] or d_str)
-                    if (
-                        config.max_hold_days is not None
-                        and pos["hold_days"] >= config.max_hold_days
-                    ):
-                        return "max_hold", d_str
-                    if idx == rows[-1]:
-                        return "end", d_str
-                    return None, d_str
-
-                # 统一退出顺序: 风控(止损/移动止损/止盈)先于计划出场 (signal/max_hold/end)。
-                # 无论 entry/exit 口径如何, 风控都是保护性离场, 必须最高优先级。
-                reason, override_price = _risk_exit(pos, idx)
-                if reason and _try_close(pos, idx, reason, d_str, override_price):
-                    closed = True
-                    break
-                reason, signal_date = _scheduled_reason(pos, idx, rows, d_str)
-                if reason and _try_close(pos, idx, reason, signal_date):
-                    closed = True
-                    break
-
-                hi = float(high_prices[idx])
-                if _valid_price(hi):
-                    pos["max_high"] = max(float(pos.get("max_high", entry_price)), hi)
-
-            if not closed:
-                if last_idx == entry_idx:
-                    _count("sell_no_future")
-                else:
-                    # 尾部仍被递延(封板/停牌)的持仓不再静默丢弃: 期末已无未来数据
-                    # 可等, 按末日价格强制记录平仓, blocked_exit_days>0 保留"曾受阻"。
-                    _try_close(
-                        pos,
-                        last_idx,
-                        str(pos.get("pending_exit_reason") or "end"),
-                        self._date_str(panel_dates[last_idx]),
-                        force=True,
-                    )
-
-        return self._calc_independent_candidate_result(trades, n_candidates, execution_stats)
 
     @staticmethod
     def _resolve_minute_fill(
@@ -1365,42 +621,8 @@ class LegacySimulator:
         """
         if minute_arr is None or len(minute_arr) == 0:
             return None
-
-        ncols = minute_arr.shape[1] if minute_arr.ndim == 2 else 1
-        opens = minute_arr[:, 0]
-        highs = minute_arr[:, 1] if ncols > 1 else opens
-        lows = minute_arr[:, 2] if ncols > 2 else opens
-        closes = minute_arr[:, 3] if ncols > 3 else opens
-        volumes = minute_arr[:, 4] if ncols > 4 else None
-        amounts = minute_arr[:, 5] if ncols > 5 else None
-
-        # 有参考线 → 穿越价成交 (逻辑同止损: 找价格穿越参考线的时刻)
-        if ref_price is not None and ref_price > 0 and np.isfinite(ref_price):
-            if side == "sell":
-                # 卖出: 价格跌破参考线 → 开盘已低于则按开盘; 否则按参考线 (低点触及)
-                if np.isfinite(opens[0]) and opens[0] <= ref_price:
-                    return float(opens[0])
-                if np.any(np.isfinite(lows) & (lows <= ref_price)):
-                    return float(ref_price)
-            else:
-                # 买入: 价格涨破参考线 → 开盘已高于则按开盘; 否则按参考线 (高点触及)
-                if np.isfinite(opens[0]) and opens[0] >= ref_price:
-                    return float(opens[0])
-                if np.any(np.isfinite(highs) & (highs >= ref_price)):
-                    return float(ref_price)
-            # 参考线存在但当日分钟K未穿越 → 用收盘 (信号确认)
-            return float(closes[-1]) if np.isfinite(closes[-1]) else None
-
-        # 无参考线 → VWAP (成交额/成交量), 退化到收盘价
-        if volumes is not None and amounts is not None:
-            total_vol = float(np.nansum(volumes))
-            total_amt = float(np.nansum(amounts))
-            if total_vol > 0 and total_amt > 0:
-                # volume 单位是手 (1 手 = 100 股), amount 是元 — 与 scoring/
-                # intraday_features/matrix 的 VWAP 同口径; 缺 x100 会放大 100 倍 (#387)
-                return total_amt / (total_vol * 100.0)
-
-        return float(closes[-1]) if np.isfinite(closes[-1]) else None
+        rows = np.require(minute_arr, dtype=np.float64, requirements="A")
+        return _rust_match.minute_price(rows, ref_price, "sell" if side == "sell" else "buy")
 
     @staticmethod
     def _resolve_minute_exit_trigger(
@@ -1410,25 +632,8 @@ class LegacySimulator:
         """分钟收盘确认向下穿越后，返回下一分钟开盘价。"""
         if minute_arr is None or len(minute_arr) < 2:
             return None
-        if ref_price is None or not np.isfinite(ref_price) or ref_price <= 0:
-            return None
-
-        ncols = minute_arr.shape[1] if minute_arr.ndim == 2 else 1
-        if ncols < 4:
-            return None
-        opens = minute_arr[:, 0]
-        closes = minute_arr[:, 3]
-        below = np.isfinite(closes) & (closes < ref_price)
-        previous_above = np.empty(len(closes), dtype=bool)
-        previous_above[0] = True
-        previous_above[1:] = np.isfinite(closes[:-1]) & (closes[:-1] >= ref_price)
-        crossings = np.flatnonzero(below & previous_above)
-        if crossings.size == 0:
-            return None
-        next_idx = int(crossings[0]) + 1
-        if next_idx >= len(opens) or not np.isfinite(opens[next_idx]) or opens[next_idx] <= 0:
-            return None
-        return float(opens[next_idx])
+        rows = np.require(minute_arr, dtype=np.float64, requirements="A")
+        return _rust_match.minute_price(rows, ref_price, "trigger")
 
     def simulate_portfolio(
         self,
@@ -1480,632 +685,8 @@ class LegacySimulator:
         cancel_event: threading.Event | None,
         options: SimulationOptions | None = None,
     ) -> SimResult:
-        options = options or SimulationOptions()
-        time_count, asset_count = matrix.shape
-        entry_prices = self._resolve_entry_prices(matrix, config)
-        prices = (matrix.open, matrix.high, matrix.low, matrix.close, matrix.score, entry_prices)
-        if matrix.price_scale is not None:
-            prices += (matrix.price_scale,)
-        native_entries = (
-            _rust_match is not None
-            and not config.minute_fill
-            and matrix.entry_price is None
-            and _native_matrix_layout(matrix.shape, prices, np.float32)
-            and _native_matrix_layout(
-                matrix.shape, (matrix.entry, matrix.tradable, matrix.limit_up_locked), np.uint8,
-            )
-            and _native_matrix_layout(matrix.shape, (matrix.entry_signal_time,), np.int32)
-        )
-        exit_prices = matrix.open if config.exit_fill == "open_t+1" else matrix.close
-        buy_cost_pct = config.buy_cost_pct()
-        sell_cost_pct = config.sell_cost_pct()
-        cash = float(config.initial_capital)
-        peak = cash
-        max_positions = max(int(config.max_positions), 0)
-        max_exposure_pct = min(max(float(config.max_exposure_pct), 0.0), 1.0)
-        positions: dict[int, dict] = {}
-        last_close = np.full(asset_count, np.nan, dtype=np.float64)
-        trades: list[TradeRecord] = []
-        equity_curve: list[dict] = []
-        drawdown_curve: list[dict] = []
-        equity_values: list[float] = []
-        exposure_values: list[float] = []
-        execution_stats = {
-            "buy_invalid_price": 0,
-            "buy_suspended": 0,
-            "buy_limit_up": 0,
-            "buy_no_slot": 0,
-            "buy_cash": 0,
-            "buy_lot_size": 0,
-            "buy_same_day_reentry": 0,
-            "buy_exposure": 0,
-            "buy_score_filter": 0,
-            "sell_invalid_price": 0,
-            "sell_suspended": 0,
-            "sell_limit_down": 0,
-            "pending_exit": 0,
-        }
-
-        minute_cache: dict = {}
-        if config.minute_fill:
-            trigger_times, trigger_assets = np.nonzero(matrix.entry | matrix.exit)
-            trigger_dates = {matrix.timestamp_labels[int(t)][:10] for t in trigger_times}
-            trigger_symbols = {matrix.symbols[int(a)] for a in trigger_assets}
-            if trigger_dates and trigger_symbols:
-                loaded = self._minute_data(list(trigger_symbols), trigger_dates, config.asset_type)
-                minute_cache = {
-                    key: value
-                    for key, value in loaded.items()
-                    if value is not None and len(value) > 0
-                }
-
-        def _count(key: str) -> None:
-            execution_stats[key] = execution_stats.get(key, 0) + 1
-
-        def _valid_price(value) -> bool:
-            return bool(np.isfinite(value) and value > 0)
-
-        def _signal_id(code: int, signal_ids: tuple[str, ...]) -> str | None:
-            return signal_ids[code] if 0 <= code < len(signal_ids) else None
-
-        def _signal_date(signal_time: int, fallback: str) -> str:
-            return matrix.timestamp_labels[signal_time][:10] if signal_time >= 0 else fallback
-
-        def _market_value() -> float:
-            total = 0.0
-            for asset, pos in positions.items():
-                mark = last_close[asset]
-                if not _valid_price(mark):
-                    mark = pos["entry_price"]
-                total += pos["shares"] * mark
-            return total
-
-        def _refill_price(time_id: int, asset_id: int, side: str, daily_price: float) -> float:
-            if not config.minute_fill or not minute_cache:
-                return daily_price
-            key = (matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10])
-            minute_rows = minute_cache.get(key)
-            if minute_rows is None:
-                return daily_price
-            scale = matrix.scale_at(time_id, asset_id)
-            reference = float(matrix.reference_price[time_id, asset_id]) / scale
-            precise = self._resolve_minute_fill(
-                minute_rows,
-                reference if _valid_price(reference) else None,
-                side,
-            )
-            return precise * scale if precise is not None else daily_price
-
-        def _minute_trigger_price(time_id: int, asset_id: int) -> float | None:
-            if not config.minute_fill or not minute_cache:
-                return None
-            key = (matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10])
-            minute_rows = minute_cache.get(key)
-            if minute_rows is None:
-                return None
-            scale = matrix.scale_at(time_id, asset_id)
-            reference = float(matrix.reference_price[time_id, asset_id]) / scale
-            trigger = self._resolve_minute_exit_trigger(
-                minute_rows,
-                reference if _valid_price(reference) else None,
-            )
-            return trigger * scale if trigger is not None else None
-
-        def _one_price_limit(time_id: int, asset_id: int, direction: str) -> bool:
-            if not matrix.tradable[time_id, asset_id]:
-                return False
-            prices = (
-                float(matrix.open[time_id, asset_id]),
-                float(matrix.high[time_id, asset_id]),
-                float(matrix.low[time_id, asset_id]),
-                float(matrix.close[time_id, asset_id]),
-            )
-            if not all(_valid_price(value) for value in prices):
-                return False
-            same_price = max(prices) - min(prices) <= max(
-                abs(prices[3]) * 1e-4, 0.01 * matrix.scale_at(time_id, asset_id)
-            )
-            flag = matrix.limit_up_locked if direction == "up" else matrix.limit_down_locked
-            return bool(flag[time_id, asset_id]) and same_price
-
-        def _intraday_entry(time_id: int, asset_id: int) -> bool:
-            """该格建仓是否发生在盘中: 分钟策略的逐格价格覆盖 (entry_price) 有限,
-            或 minute_fill 细化可用。粗粒度: 只要有分钟数据即视为盘中 — 方向保守
-            (多计入峰值 → 早退出), 不会像漏计那样高估收益。"""
-            if matrix.entry_price is not None and bool(
-                np.isfinite(matrix.entry_price[time_id, asset_id])
-            ):
-                return True
-            return config.minute_fill and bool(minute_cache)
-
-        def _can_buy(time_id: int, asset_id: int) -> tuple[bool, str]:
-            if not matrix.tradable[time_id, asset_id]:
-                return False, "buy_suspended"
-            if not _valid_price(entry_prices[time_id, asset_id]):
-                return False, "buy_invalid_price"
-            if config.entry_fill == "close_t" and bool(matrix.limit_up_locked[time_id, asset_id]):
-                # close_t 按信号日收盘价成交: 收盘封板(含一字)在收盘价的买队排队
-                # 现实中排不进, 一律拦截 — 旧实现只拦一字板, 尾盘封板股按涨停价
-                # "成交"导致回测收益虚高。open_t+1 按次日开盘成交, 不受此限。
-                return False, "buy_limit_up"
-            if _one_price_limit(time_id, asset_id, "up"):
-                return False, "buy_limit_up"
-            return True, ""
-
-        def _can_sell(
-            time_id: int, asset_id: int, override: float | None = None
-        ) -> tuple[bool, str]:
-            if not matrix.tradable[time_id, asset_id]:
-                return False, "sell_suspended"
-            price = override if override is not None else exit_prices[time_id, asset_id]
-            if not _valid_price(price):
-                return False, "sell_invalid_price"
-            if (
-                override is None
-                and config.exit_fill == "close_t"
-                and bool(matrix.limit_down_locked[time_id, asset_id])
-            ):
-                # close_t 按当日收盘价卖出: 收盘封死跌停(含一字)的卖队排队现实中
-                # 排不出去, 拦截并经 pending_exit 递延到下一可卖日 — 与独立路径/
-                # legacy 路径同口径 (本路径此前只拦一字板, 尾盘封板股按跌停价
-                # "卖出"导致亏损被低估)。
-                return False, "sell_limit_down"
-            if _one_price_limit(time_id, asset_id, "down"):
-                return False, "sell_limit_down"
-            return True, ""
-
-        def _mark_pending(
-            asset_id: int,
-            reason: str,
-            signal_date: str,
-            signal_id: str | None = None,
-            next_open: bool = False,
-        ) -> None:
-            pos = positions[asset_id]
-            if not pos.get("pending_exit_reason"):
-                pos["pending_exit_reason"] = reason
-                pos["pending_exit_signal_date"] = signal_date
-                pos["pending_exit_signal_id"] = signal_id
-                _count("pending_exit")
-            if next_open:
-                pos["pending_exit_next_open"] = True
-            pos["blocked_exit_days"] += 1
-
-        def _sell(
-            time_id: int,
-            asset_id: int,
-            reason: str,
-            signal_date: str,
-            sold_today: set[int],
-            override: float | None = None,
-        ) -> None:
-            nonlocal cash
-            pos = positions.pop(asset_id)
-            exit_price = (
-                float(override)
-                if override is not None
-                else _refill_price(time_id, asset_id, "sell", float(exit_prices[time_id, asset_id]))
-            )
-            exit_value = round(pos["shares"] * exit_price * (1 - sell_cost_pct), 2)
-            cash = round(cash + exit_value, 2)
-            pnl_amount = round(exit_value - pos["entry_value"], 2)
-            pnl_pct = pnl_amount / pos["entry_value"] if pos["entry_value"] > 0 else 0.0
-            sold_today.add(asset_id)
-            trades.append(
-                TradeRecord(
-                    symbol=matrix.symbols[asset_id],
-                    name=matrix.names[asset_id],
-                    entry_date=pos["entry_date"],
-                    exit_date=matrix.timestamp_labels[time_id][:10],
-                    entry_price=round(float(pos["fill_price"]), 4),
-                    exit_price=round(exit_price / matrix.scale_at(time_id, asset_id), 4),
-                    pnl_pct=round(float(pnl_pct), 6),
-                    duration=int(pos["hold_days"]),
-                    exit_reason=reason,
-                    shares=round(float(pos["lots"]) * 100, 4),
-                    lots=round(float(pos["lots"]), 2),
-                    position_pct=round(float(pos["position_pct"]), 6),
-                    entry_value=round(float(pos["entry_value"]), 2),
-                    exit_value=round(float(exit_value), 2),
-                    pnl_amount=round(float(pnl_amount), 2),
-                    entry_score=round(float(pos["entry_score"]), 2),
-                    entry_signal_date=pos["entry_signal_date"],
-                    exit_signal_date=signal_date,
-                    blocked_exit_days=int(pos["blocked_exit_days"]),
-                    entry_signal_id=pos["entry_signal_id"],
-                    exit_signal_id=(
-                        pos.get("pending_exit_signal_id")
-                        or _signal_id(
-                            int(matrix.exit_signal_code[time_id, asset_id]), matrix.exit_signal_ids
-                        )
-                    )
-                    if reason == "signal"
-                    else None,
-                )
-            )
-
-        def _try_sell(
-            time_id: int,
-            asset_id: int,
-            reason: str,
-            signal_date: str,
-            sold_today: set[int],
-            override: float | None = None,
-        ) -> bool:
-            signal_id = (
-                _signal_id(int(matrix.exit_signal_code[time_id, asset_id]), matrix.exit_signal_ids)
-                if reason == "signal"
-                else None
-            )
-            minute_trigger = config.exit_fill == "signal_next_minute" and reason == "signal"
-            if minute_trigger and override is None:
-                pos = positions[asset_id]
-                if pos.get("pending_exit_next_open"):
-                    override = float(matrix.open[time_id, asset_id])
-                else:
-                    override = _minute_trigger_price(time_id, asset_id)
-                    if override is None:
-                        _mark_pending(asset_id, reason, signal_date, signal_id, next_open=True)
-                        _count("sell_minute_trigger_fallback")
-                        return False
-            ok, blocked = _can_sell(time_id, asset_id, override)
-            if not ok:
-                _mark_pending(
-                    asset_id,
-                    reason,
-                    signal_date,
-                    signal_id,
-                    next_open=minute_trigger,
-                )
-                _count(blocked)
-                return False
-            _sell(time_id, asset_id, reason, signal_date, sold_today, override)
-            return True
-
-        for time_id, date_label in enumerate(matrix.timestamp_labels):
-            date_text = date_label[:10]
-            if time_id % 20 == 0:
-                if cancel_event is not None and cancel_event.is_set():
-                    logger.info("回测被用户取消 (第 %d/%d 天)", time_id, time_count)
-                    break
-                if progress_cb is not None:
-                    try:
-                        progress_cb(
-                            {
-                                "day": time_id + 1,
-                                "total": time_count,
-                                "date": date_text,
-                                "equity": round(cash + _market_value(), 2),
-                            }
-                        )
-                    except Exception:
-                        pass
-
-            sold_today: set[int] = set()
-            for pos in positions.values():
-                pos["hold_days"] += 1
-
-            for asset_id in list(positions):
-                pos = positions.get(asset_id)
-                if pos is None or pos.get("pending_exit_reason") or pos["entry_date"] == date_text:
-                    continue
-                if not matrix.tradable[time_id, asset_id] or pos["entry_price"] <= 0:
-                    continue
-                open_price = float(matrix.open[time_id, asset_id])
-                low_price = float(matrix.low[time_id, asset_id])
-                high_price = float(matrix.high[time_id, asset_id])
-                entry_price = float(pos["entry_price"])
-                peak_price = float(pos["max_high"])
-                risk_lines: list[tuple[float, str]] = []
-                if config.stop_loss_pct is not None:
-                    risk_lines.append((entry_price * (1 - abs(config.stop_loss_pct)), "stop_loss"))
-                if config.trailing_stop_pct is not None:
-                    risk_lines.append(
-                        (peak_price * (1 - abs(config.trailing_stop_pct)), "trailing_stop")
-                    )
-                activate = config.trailing_take_profit_activate_pct
-                drawdown = config.trailing_take_profit_drawdown_pct
-                if activate is not None and drawdown is not None and peak_price > entry_price:
-                    if peak_price / entry_price - 1 >= abs(float(activate)):
-                        risk_lines.append(
-                            (peak_price * (1 - abs(float(drawdown))), "trailing_take_profit")
-                        )
-                valid_lines = [(line, reason) for line, reason in risk_lines if _valid_price(line)]
-                if valid_lines:
-                    stop_price, reason = max(valid_lines, key=lambda item: item[0])
-                    override = None
-                    if _valid_price(open_price) and open_price <= stop_price:
-                        override = open_price
-                    elif _valid_price(low_price) and low_price <= stop_price:
-                        override = stop_price
-                    if override is not None:
-                        _try_sell(time_id, asset_id, reason, date_text, sold_today, override)
-                        continue
-                if config.take_profit_pct is not None:
-                    take_profit = entry_price * (1 + abs(float(config.take_profit_pct)))
-                    if _valid_price(open_price) and open_price >= take_profit:
-                        _try_sell(
-                            time_id, asset_id, "take_profit", date_text, sold_today, open_price
-                        )
-                    elif _valid_price(high_price) and high_price >= take_profit:
-                        _try_sell(
-                            time_id, asset_id, "take_profit", date_text, sold_today, take_profit
-                        )
-
-            for asset_id in list(positions):
-                pos = positions.get(asset_id)
-                if pos is None:
-                    continue
-                reason = ""
-                signal_date = date_text
-                if pos.get("pending_exit_reason"):
-                    reason = str(pos["pending_exit_reason"])
-                    signal_date = str(pos.get("pending_exit_signal_date") or date_text)
-                elif matrix.exit[time_id, asset_id]:
-                    reason = "signal"
-                    signal_date = _signal_date(
-                        int(matrix.exit_signal_time[time_id, asset_id]), date_text
-                    )
-                elif config.max_hold_days is not None and pos["hold_days"] >= config.max_hold_days:
-                    reason = "max_hold"
-                elif time_id == time_count - 1:
-                    reason = "end"
-                if reason:
-                    _try_sell(time_id, asset_id, reason, signal_date, sold_today)
-
-            if time_id < time_count - 1 and max_positions > 0:
-                slots = max(max_positions - len(positions), 0)
-                selection = (
-                    _rust_match.select_daily_entries(
-                        matrix, entry_prices, time_id, list(positions), list(sold_today), slots,
-                        (config.entry_fill == "close_t", config.score_min, config.score_max),
-                    )
-                    if native_entries
-                    else None
-                )
-                if selection is None:
-                    candidates: list[tuple[int, float]] = []
-                    for asset_id in np.flatnonzero(matrix.entry[time_id]):
-                        asset = int(asset_id)
-                        if asset in positions:
-                            continue
-                        if asset in sold_today:
-                            _count("buy_same_day_reentry")
-                            continue
-                        ok, blocked = _can_buy(time_id, asset)
-                        if not ok:
-                            _count(blocked)
-                            continue
-                        score = _matrix_entry_score(matrix, time_id, asset)
-                        if config.score_min is not None and score < config.score_min:
-                            _count("buy_score_filter")
-                            continue
-                        if config.score_max is not None and score > config.score_max:
-                            _count("buy_score_filter")
-                            continue
-                        candidates.append((asset, score))
-                    candidates.sort(key=lambda item: item[1], reverse=True)
-                    if slots == 0:
-                        execution_stats["buy_no_slot"] += len(candidates)
-                    selected = candidates[:slots]
-                else:
-                    selected, rejected, python_sort = selection
-                    for key, count in zip(_ENTRY_REJECTIONS, rejected, strict=True):
-                        execution_stats[key] += count
-                    if python_sort:
-                        selected.sort(key=lambda item: item[1], reverse=True)
-                        selected = selected[:slots]
-                if selected:
-                    market_value_before = _market_value()
-                    equity_before = cash + market_value_before
-                    target_value = equity_before * max_exposure_pct / max_positions
-                    exposure_capacity = equity_before * max_exposure_pct - market_value_before
-                    if equity_before <= 0 or exposure_capacity <= 0 or max_exposure_pct <= 0:
-                        execution_stats["buy_exposure"] += len(selected)
-                    else:
-                        weights = np.repeat(1 / len(selected), len(selected))
-                        if config.position_sizing == "score_weight":
-                            raw_weights = np.array([max(item[1], 0.0) for item in selected])
-                            if raw_weights.sum() > 0:
-                                weights = raw_weights / raw_weights.sum()
-                        policy_scale = 1.0
-                        if (
-                            config.position_sizing == "policy"
-                            and config.position_policy_compute is not None
-                        ):
-                            policy_returns: dict[str, np.ndarray] = {}
-                            for asset_id, _score in selected:
-                                # 窗口截止到入场信号日 (与评分同时刻) — open_t+1 成交日
-                                # 的 K 线对决策是未来数据, 不得进入。
-                                source_time = int(matrix.entry_signal_time[time_id, int(asset_id)])
-                                if source_time < 0:
-                                    source_time = time_id
-                                col = matrix.close[
-                                    max(0, source_time - 59) : source_time + 1, int(asset_id)
-                                ].astype(np.float64)
-                                finite = col[np.isfinite(col)]
-                                if finite.size >= 2:
-                                    sym = str(matrix.symbols[int(asset_id)])
-                                    policy_returns[sym] = np.diff(finite) / finite[:-1]
-                            weights, policy_scale = _apply_position_policy(
-                                config,
-                                [(str(matrix.symbols[int(a)]), float(s)) for a, s in selected],
-                                policy_returns,
-                                trades,
-                                cash,
-                                equity_before,
-                                peak,
-                                len(positions),
-                                execution_stats,
-                            )
-                        total_budget = min(cash, exposure_capacity, target_value * len(selected))
-                        if policy_scale < 1.0:
-                            total_budget = max(total_budget * policy_scale, 0.0)
-                        for (asset_id, entry_score), weight in zip(selected, weights, strict=False):
-                            if len(positions) >= max_positions:
-                                _count("buy_no_slot")
-                                break
-                            market_value = _market_value()
-                            equity = cash + market_value
-                            capacity = equity * max_exposure_pct - market_value
-                            allocation = min(
-                                total_budget * float(weight), target_value, cash, capacity
-                            )
-                            if allocation <= 0:
-                                _count("buy_exposure")
-                                continue
-                            entry_price = _refill_price(
-                                time_id, asset_id, "buy", float(entry_prices[time_id, asset_id])
-                            )
-                            scale = matrix.scale_at(time_id, asset_id)
-                            fill_price = entry_price / scale
-                            if (
-                                matrix.price_scale is not None
-                                and not config.minute_fill
-                                and matrix.entry_price is None
-                            ):
-                                # The daily matrix stores float32. Restore the exchange tick
-                                # before flooring a cash allocation exactly equal to one lot.
-                                fill_price = round(fill_price, 3)
-                            lot_cost = fill_price * 100 * (1 + buy_cost_pct)
-                            lots = np.floor(allocation / lot_cost)
-                            shares = lots * 100 / scale
-                            entry_value = round(lots * lot_cost, 2)
-                            if shares <= 0:
-                                _count("buy_lot_size")
-                                continue
-                            if entry_value > cash + 1e-6:
-                                _count("buy_cash")
-                                continue
-                            if entry_value > capacity + 1e-6:
-                                _count("buy_exposure")
-                                continue
-                            cash = round(cash - entry_value, 2)
-                            positions[asset_id] = {
-                                "entry_date": date_text,
-                                "entry_signal_date": _signal_date(
-                                    int(matrix.entry_signal_time[time_id, asset_id]), date_text
-                                ),
-                                "entry_signal_id": _signal_id(
-                                    int(matrix.entry_signal_code[time_id, asset_id]),
-                                    matrix.entry_signal_ids,
-                                ),
-                                "entry_price": entry_price,
-                                "entry_value": entry_value,
-                                "shares": shares,
-                                "lots": lots,
-                                "fill_price": fill_price,
-                                "position_pct": entry_value / equity_before
-                                if equity_before > 0
-                                else 0.0,
-                                "entry_score": entry_score,
-                                "max_high": entry_price,
-                                "hold_days": 0,
-                                "pending_exit_reason": None,
-                                "pending_exit_signal_date": None,
-                                "pending_exit_signal_id": None,
-                                "pending_exit_next_open": False,
-                                "blocked_exit_days": 0,
-                            }
-
-            for asset_id, pos in positions.items():
-                high_price = float(matrix.high[time_id, asset_id])
-                # close_t 且收盘价成交的当日建仓: 当日 high 在建仓之前, 不进移动
-                # 止损峰值; 盘中成交 (override/minute_fill) 与 open 成交仍计入。
-                if _valid_price(high_price) and not (
-                    config.entry_fill == "close_t"
-                    and not _intraday_entry(time_id, asset_id)
-                    and pos["entry_date"] == date_text
-                ):
-                    pos["max_high"] = max(float(pos["max_high"]), high_price)
-            valid_closes = np.isfinite(matrix.close[time_id]) & (matrix.close[time_id] > 0)
-            last_close[valid_closes] = matrix.close[time_id, valid_closes]
-
-            market_value = _market_value()
-            equity = cash + market_value
-            peak = max(peak, equity)
-            drawdown = (equity - peak) / peak if peak > 0 else 0.0
-            exposure = market_value / equity if equity > 0 else 0.0
-            equity_value = round(float(equity), 2)
-            exposure_value = round(float(exposure), 4)
-            equity_values.append(equity_value)
-            exposure_values.append(exposure_value)
-            if options.include_curves:
-                equity_curve.append(
-                    {
-                        "date": date_text,
-                        "value": equity_value,
-                        "cash": round(float(cash), 2),
-                        "positions": len(positions),
-                        "exposure": exposure_value,
-                    }
-                )
-                drawdown_curve.append(
-                    {
-                        "date": date_text,
-                        "value": round(float(drawdown), 4),
-                    }
-                )
-
-        # 期末仍持仓 (含被封板/停牌递延的): 不再只计入 pending_exit_positions 而
-        # 静默丢弃交易记录 — 按该标的最后一个价格有效日强制落账,
-        # blocked_exit_days 保留"曾受阻"痕迹 (与独立路径的期末兜底同口径,
-        # n_trades/win_rate 与权益口径不再分裂)。先取 pending 计数再清仓。
-        pending_exit_count = sum(1 for pos in positions.values() if pos.get("pending_exit_reason"))
-        trades_before_settlement = len(trades)
-        for asset_id in list(positions):
-            last_time = None
-            for t in range(time_count - 1, -1, -1):
-                if _valid_price(exit_prices[t, asset_id]):
-                    last_time = t
-                    break
-            if last_time is None:
-                continue
-            _sell(
-                last_time,
-                asset_id,
-                str(positions[asset_id].get("pending_exit_reason") or "end"),
-                matrix.timestamp_labels[last_time][:10],
-                set(),
-            )
-
-        if len(trades) > trades_before_settlement:
-            self._reconcile_terminal_curve(
-                equity_values,
-                exposure_values,
-                equity_curve,
-                drawdown_curve,
-                initial_capital=config.initial_capital,
-                cash=cash,
-                market_value=_market_value(),
-                positions=len(positions),
-            )
-
-        statistics_started = time.perf_counter()
-        stats = self._calc_portfolio_stats_from_values(
-            equity_values,
-            exposure_values,
-            trades,
-            config.initial_capital,
-            include_monte_carlo=options.include_monte_carlo,
-        )
-        stats["statistics_ms"] = round(
-            (time.perf_counter() - statistics_started) * 1000,
-            1,
-        )
-        stats["execution"] = execution_stats
-        stats["pending_exit_positions"] = pending_exit_count
-        stats["terminal_settlement_count"] = len(trades) - trades_before_settlement
-        stats["market_matrix_shape"] = [time_count, asset_count]
-        stats["market_matrix_bytes"] = matrix.nbytes
-        return SimResult(
-            equity_curve=equity_curve if options.include_curves else [],
-            drawdown_curve=drawdown_curve if options.include_curves else [],
-            trades=trades if options.include_trades else [],
-            per_symbol_stats=(
-                self._calc_per_symbol(trades) if options.include_per_symbol_stats else []
-            ),
-            stats=stats,
+        return self._run_native_matrix(
+            matrix, config, progress_cb, cancel_event, options or SimulationOptions(),
         )
 
     def simulate_portfolio_legacy(
@@ -2123,686 +704,13 @@ class LegacySimulator:
         if panel.is_empty():
             return self._empty_result()
 
-        n = len(panel)
-        panel_dates = panel["date"].to_numpy()
-        panel_symbols = panel["symbol"].to_numpy()
 
-        ent_raw = np.zeros(n, dtype=bool)
-        ext_raw = np.zeros(n, dtype=bool)
-        if entries is not None and len(entries) == n:
-            ent_raw = entries.to_numpy().astype(bool)
-        if exits is not None and len(exits) == n:
-            ext_raw = exits.to_numpy().astype(bool)
-        if not ent_raw.any():
+        prepared = prepare_panel(panel, entries, exits, config, entry_signal_ids, exit_signal_ids)
+        if prepared is None:
             return self._empty_result()
-
-        entry_signal_dates = np.array([None] * n, dtype=object)
-        exit_signal_dates = np.array([None] * n, dtype=object)
-        same_prev_symbol = panel_symbols[1:] == panel_symbols[:-1]
-
-        # 建仓口径: close_t 用信号日收盘, open_t+1 右移到次日 open 成交。
-        ent = np.zeros(n, dtype=bool)
-        if config.entry_fill == "open_t+1":
-            ent[1:] = ent_raw[:-1] & same_prev_symbol
-            for idx in np.flatnonzero(ent):
-                entry_signal_dates[idx] = self._date_str(panel_dates[idx - 1])
-        else:
-            ent = ent_raw
-            for idx in np.flatnonzero(ent):
-                entry_signal_dates[idx] = self._date_str(panel_dates[idx])
-
-        # 清仓口径: 独立于建仓。
-        ext = np.zeros(n, dtype=bool)
-        if config.exit_fill == "open_t+1":
-            ext[1:] = ext_raw[:-1] & same_prev_symbol
-            for idx in np.flatnonzero(ext):
-                exit_signal_dates[idx] = self._date_str(panel_dates[idx - 1])
-        else:
-            ext = ext_raw
-            for idx in np.flatnonzero(ext):
-                exit_signal_dates[idx] = self._date_str(panel_dates[idx])
-
-        open_prices = panel["open"].to_numpy()
-        high_prices = panel["high"].to_numpy() if "high" in panel.columns else open_prices
-        low_prices = panel["low"].to_numpy()
-        close_prices = panel["close"].to_numpy()
-        # 撮合价: 建仓/清仓各自独立选列。
-        entry_prices = open_prices if config.entry_fill == "open_t+1" else close_prices
-        exit_prices = open_prices if config.exit_fill == "open_t+1" else close_prices
-        has_volume = "volume" in panel.columns
-        volumes = panel["volume"].fill_null(0).to_numpy() if has_volume else np.ones(n, dtype=float)
-        names = (
-            panel["name"].fill_null("").to_numpy()
-            if "name" in panel.columns
-            else np.array([""] * n)
-        )
-        scores = (
-            panel["score"].fill_null(0).to_numpy()
-            if "score" in panel.columns
-            else np.zeros(n, dtype=float)
-        )
-        trade_scores = scores.copy()
-        # 评分跟随建仓口径 shift (评分在买入日生效)。
-        if config.entry_fill == "open_t+1":
-            trade_scores[1:] = np.where(
-                panel_symbols[1:] == panel_symbols[:-1], scores[:-1], trade_scores[1:]
-            )
-        limit_up_flags = (
-            panel["signal_limit_up"].fill_null(False).to_numpy().astype(bool)
-            if "signal_limit_up" in panel.columns
-            else np.zeros(n, dtype=bool)
-        )
-        limit_down_flags = (
-            panel["signal_limit_down"].fill_null(False).to_numpy().astype(bool)
-            if "signal_limit_down" in panel.columns
-            else np.zeros(n, dtype=bool)
-        )
-
-        date_to_indices: dict[str, list[int]] = {}
-        for i, d in enumerate(panel_dates):
-            d_str = self._date_str(d)
-            date_to_indices.setdefault(d_str, []).append(i)
-        all_dates = sorted(date_to_indices.keys())
-        if not all_dates:
-            return self._empty_result()
-
-        buy_cost_pct = config.buy_cost_pct()
-        sell_cost_pct = config.sell_cost_pct()
-        cash = float(config.initial_capital)
-        peak = cash
-        max_positions = max(int(config.max_positions), 0)
-        max_exposure_pct = min(max(float(getattr(config, "max_exposure_pct", 1.0)), 0.0), 1.0)
-        score_min = getattr(config, "score_min", None)
-        score_max = getattr(config, "score_max", None)
-        positions: dict[str, dict] = {}
-        last_close: dict[str, float] = {}
-        trades: list[TradeRecord] = []
-        # 仓位策略 recent_returns 切片用: 面板按 symbol 连续排序, 记录每标的首行。
-        symbol_first_row: dict[str, int] = {}
-        if config.position_sizing == "policy" and config.position_policy_compute is not None:
-            uniq_syms, first_idx = np.unique(panel_symbols, return_index=True)
-            symbol_first_row = {str(s): int(i) for s, i in zip(uniq_syms, first_idx, strict=True)}
-
-        # ── 分钟K精确成交预加载 ──
-        # 信号触发日加载分钟K, 成交时用穿越价/VWAP替代收盘价
-        minute_cache: dict = {}  # {(symbol, date_str): structured ndarray}
-        if config.minute_fill:
-            trigger_dates: set[str] = set()
-            trigger_symbols: set[str] = set()
-            for idx in range(n):
-                if ent[idx] or ext[idx]:
-                    trigger_dates.add(self._date_str(panel_dates[idx]))
-                    trigger_symbols.add(str(panel_symbols[idx]))
-            if trigger_dates and trigger_symbols:
-                asset_type = (
-                    "etf"
-                    if all(
-                        str(s).endswith(".SH") and str(s).startswith("5")
-                        for s in list(trigger_symbols)[:5]
-                    )
-                    else "stock"
-                )
-                loaded = self._minute_data(list(trigger_symbols), trigger_dates, asset_type)
-                for key, marr in loaded.items():
-                    if marr is not None and len(marr) > 0:
-                        minute_cache[key] = marr
-
-        def _refill_price(idx: int, side: str, daily_price: float) -> float:
-            """分钟K精确成交价; 无数据则降级为 daily_price。"""
-            if not config.minute_fill or not minute_cache:
-                return daily_price
-            sym = str(panel_symbols[idx])
-            d_str = self._date_str(panel_dates[idx])
-            marr = minute_cache.get((sym, d_str))
-            if marr is None:
-                return daily_price
-            # 参考线: 从 panel 取 ma5/ma10/ma20 作为近似 (均线类信号)。
-            # 当日已知纪律 (#388, 与 matrix 路径同口径): enriched maN 含当根收盘,
-            # 盘中成交不可能知道当日收盘 → 代数剔除; close 缺失/非法时退回原均线。
-            ref = None
-            for col, win in (("ma5", 5), ("ma10", 10), ("ma20", 20)):
-                if col in panel.columns:
-                    val = panel[col][idx]
-                    try:
-                        fv = float(val)
-                        if not (fv > 0 and np.isfinite(fv)):
-                            continue
-                        try:
-                            cv = float(panel["close"][idx])
-                        except (TypeError, ValueError):
-                            cv = float("nan")
-                        ref = (
-                            (win * fv - cv) / (win - 1)
-                            if (win > 1 and cv > 0 and np.isfinite(cv))
-                            else fv
-                        )
-                        break
-                    except (TypeError, ValueError):
-                        pass
-            precise = self._resolve_minute_fill(marr, ref, side)
-            return precise if precise is not None else daily_price
-
-        equity_curve: list[dict] = []
-        drawdown_curve: list[dict] = []
-        execution_stats: dict[str, int] = {
-            "buy_invalid_price": 0,
-            "buy_suspended": 0,
-            "buy_limit_up": 0,
-            "buy_no_slot": 0,
-            "buy_cash": 0,
-            "buy_lot_size": 0,
-            "buy_same_day_reentry": 0,
-            "buy_exposure": 0,
-            "buy_score_filter": 0,
-            "sell_invalid_price": 0,
-            "sell_suspended": 0,
-            "sell_limit_down": 0,
-            "pending_exit": 0,
-        }
-
-        def _count(key: str) -> None:
-            execution_stats[key] = execution_stats.get(key, 0) + 1
-
-        def _valid_price(value) -> bool:
-            try:
-                v = float(value)
-            except (TypeError, ValueError):
-                return False
-            return v > 0 and np.isfinite(v)
-
-        def _market_value() -> float:
-            value = 0.0
-            for pos in positions.values():
-                mark = last_close.get(pos["symbol"], pos["entry_price"])
-                value += pos["shares"] * mark
-            return value
-
-        def _is_suspended(idx: int) -> bool:
-            o = float(open_prices[idx])
-            h = float(high_prices[idx])
-            low_price = float(low_prices[idx])
-            c = float(close_prices[idx])
-            valid_bar = any(_valid_price(x) for x in (o, h, low_price, c))
-            if not valid_bar:
-                return True
-            if has_volume and float(volumes[idx] or 0) <= 0:
-                same_price = max(o, h, low_price, c) - min(o, h, low_price, c) <= max(
-                    abs(c) * 1e-4, 0.01
-                )
-                if same_price:
-                    return True
-            return False
-
-        def _is_one_price_limit(idx: int, direction: str) -> bool:
-            if _is_suspended(idx):
-                return False
-            o = float(open_prices[idx])
-            h = float(high_prices[idx])
-            low_price = float(low_prices[idx])
-            c = float(close_prices[idx])
-            if not all(_valid_price(x) for x in (o, h, low_price, c)):
-                return False
-            same_price = max(o, h, low_price, c) - min(o, h, low_price, c) <= max(
-                abs(c) * 1e-4, 0.01
-            )
-            if direction == "up":
-                return bool(limit_up_flags[idx]) and same_price
-            return bool(limit_down_flags[idx]) and same_price
-
-        def _can_buy(idx: int) -> tuple[bool, str]:
-            if _is_suspended(idx):
-                return False, "buy_suspended"
-            if not _valid_price(entry_prices[idx]):
-                return False, "buy_invalid_price"
-            if config.entry_fill == "close_t" and bool(limit_up_flags[idx]):
-                # close_t 按信号日收盘价成交: 收盘封板(含一字)在收盘价的买队排队
-                # 现实中排不进, 一律拦截 — 旧实现只拦一字板, 尾盘封板股按涨停价
-                # "成交"导致回测收益虚高。open_t+1 按次日开盘成交, 不受此限。
-                return False, "buy_limit_up"
-            if _is_one_price_limit(idx, "up"):
-                return False, "buy_limit_up"
-            return True, ""
-
-        def _can_sell(idx: int, exit_price_override: float | None = None) -> tuple[bool, str]:
-            if _is_suspended(idx):
-                return False, "sell_suspended"
-            exit_price = (
-                exit_price_override if exit_price_override is not None else exit_prices[idx]
-            )
-            if not _valid_price(exit_price):
-                return False, "sell_invalid_price"
-            if (
-                exit_price_override is None
-                and config.exit_fill == "close_t"
-                and bool(limit_down_flags[idx])
-            ):
-                # close_t 按当日收盘价卖出: 收盘封死跌停(含一字)的卖队排队现实中
-                # 排不出去, 拦截并经 pending_exit 递延到下一可卖日 — 旧实现只拦
-                # 一字跌停, 尾盘封板股按跌停价"卖出"导致亏损被低估(涨停拒买的
-                # 镜像问题)。日内风控线(override)是盘中成交, 不受收盘封板影响。
-                return False, "sell_limit_down"
-            if _is_one_price_limit(idx, "down"):
-                return False, "sell_limit_down"
-            return True, ""
-
-        def _mark_pending(sym: str, reason: str, signal_date: str) -> None:
-            pos = positions[sym]
-            if not pos.get("pending_exit_reason"):
-                pos["pending_exit_reason"] = reason
-                pos["pending_exit_signal_date"] = signal_date
-                _count("pending_exit")
-            pos["blocked_exit_days"] = int(pos.get("blocked_exit_days", 0)) + 1
-
-        def _sell(
-            sym: str,
-            idx: int,
-            reason: str,
-            signal_date: str,
-            sold_today: set[str],
-            exit_price_override: float | None = None,
-        ) -> None:
-            nonlocal cash
-            pos = positions.pop(sym)
-            if exit_price_override is not None:
-                exit_price = float(exit_price_override)
-            else:
-                exit_price = _refill_price(idx, "sell", float(exit_prices[idx]))
-            exit_value = round(pos["shares"] * exit_price * (1 - sell_cost_pct), 2)
-            cash = round(cash + exit_value, 2)
-            pnl_amount = round(exit_value - pos["entry_value"], 2)
-            pnl_pct = (
-                (exit_value - pos["entry_value"]) / pos["entry_value"]
-                if pos["entry_value"] > 0
-                else 0.0
-            )
-            sold_today.add(sym)
-            trades.append(
-                TradeRecord(
-                    symbol=sym,
-                    name=pos.get("name", ""),
-                    entry_date=pos["entry_date"],
-                    exit_date=self._date_str(panel_dates[idx]),
-                    entry_price=round(float(pos["entry_price"]), 4),
-                    exit_price=round(exit_price, 4),
-                    pnl_pct=round(float(pnl_pct), 6),
-                    duration=int(pos["hold_days"]),
-                    exit_reason=reason,
-                    shares=round(float(pos["shares"]), 4),
-                    lots=round(float(pos["lots"]), 2),
-                    position_pct=round(float(pos.get("position_pct", 0.0)), 6),
-                    entry_value=round(float(pos["entry_value"]), 2),
-                    exit_value=round(float(exit_value), 2),
-                    pnl_amount=round(float(pnl_amount), 2),
-                    entry_score=round(float(pos["entry_score"]), 2)
-                    if pos.get("entry_score") is not None
-                    else None,
-                    entry_signal_date=pos.get("entry_signal_date"),
-                    exit_signal_date=signal_date,
-                    blocked_exit_days=int(pos.get("blocked_exit_days", 0)),
-                    entry_signal_id=pos.get("entry_signal_id"),
-                    exit_signal_id=_resolve_signal_id(panel, idx, exit_signal_ids)
-                    if reason == "signal"
-                    else None,
-                )
-            )
-
-        def _try_sell(
-            sym: str,
-            idx: int | None,
-            reason: str,
-            signal_date: str,
-            sold_today: set[str],
-            exit_price_override: float | None = None,
-        ) -> bool:
-            if idx is None:
-                _mark_pending(sym, reason, signal_date)
-                _count("sell_suspended")
-                return False
-            ok, block_reason = _can_sell(idx, exit_price_override)
-            if not ok:
-                _mark_pending(sym, reason, signal_date)
-                _count(block_reason)
-                return False
-            _sell(sym, idx, reason, signal_date, sold_today, exit_price_override)
-            return True
-
-        def _process_scheduled_exits(
-            d_idx: int,
-            d_str: str,
-            row_by_symbol: dict[str, int],
-            sold_today: set[str],
-        ) -> None:
-            for sym in list(positions.keys()):
-                pos = positions.get(sym)
-                if pos is None:
-                    continue
-                idx = row_by_symbol.get(sym)
-                reason = ""
-                signal_date = d_str
-                if pos.get("pending_exit_reason"):
-                    reason = str(pos["pending_exit_reason"])
-                    signal_date = str(pos.get("pending_exit_signal_date") or d_str)
-                # 卖点信号优先于到期: 策略主动离场先于 max_hold 兜底。
-                elif idx is not None and ext[idx]:
-                    reason = "signal"
-                    signal_date = str(exit_signal_dates[idx] or d_str)
-                elif config.max_hold_days is not None and pos["hold_days"] >= config.max_hold_days:
-                    reason = "max_hold"
-                elif d_idx == len(all_dates) - 1:
-                    reason = "end"
-                if reason:
-                    _try_sell(sym, idx, reason, signal_date, sold_today)
-
-        def _process_risk_exits(
-            d_str: str, row_by_symbol: dict[str, int], sold_today: set[str]
-        ) -> None:
-            for sym in list(positions.keys()):
-                pos = positions.get(sym)
-                if pos is None or pos.get("pending_exit_reason"):
-                    continue
-                if pos.get("entry_date") == d_str:
-                    continue
-                idx = row_by_symbol.get(sym)
-                if idx is None or pos["entry_price"] <= 0:
-                    continue
-                open_price = float(open_prices[idx])
-                low_price = float(low_prices[idx])
-                high_price = float(high_prices[idx])
-                entry_price = float(pos["entry_price"])
-                peak_price = float(pos.get("max_high", entry_price))
-                risk_lines: list[tuple[float, str]] = []
-
-                if config.stop_loss_pct is not None:
-                    risk_lines.append((entry_price * (1 - abs(config.stop_loss_pct)), "stop_loss"))
-
-                if config.trailing_stop_pct is not None and peak_price > 0:
-                    risk_lines.append(
-                        (peak_price * (1 - abs(config.trailing_stop_pct)), "trailing_stop")
-                    )
-
-                activate_pct = getattr(config, "trailing_take_profit_activate_pct", None)
-                drawdown_pct = getattr(config, "trailing_take_profit_drawdown_pct", None)
-                if (
-                    activate_pct is not None
-                    and drawdown_pct is not None
-                    and peak_price > entry_price
-                ):
-                    peak_profit = peak_price / entry_price - 1
-                    if peak_profit >= abs(float(activate_pct)):
-                        # 回撤止盈触发线: 相对峰值价回撤 drawdown 个点 (纯峰值口径)
-                        # 启动门槛用成本基准的浮盈率, 触发线用峰值基准, 与 trailing_stop 同口径
-                        take_profit_line = peak_price * (1 - abs(float(drawdown_pct)))
-                        risk_lines.append((take_profit_line, "trailing_take_profit"))
-
-                # 止损/移损/回撤止盈: 价格跌破风控线触发
-                risk_lines = [(line, reason) for line, reason in risk_lines if _valid_price(line)]
-                if risk_lines:
-                    stop_price, reason = max(risk_lines, key=lambda item: item[0])
-                    exit_price_override = None
-                    if _valid_price(open_price) and open_price <= stop_price:
-                        exit_price_override = open_price
-                    elif _valid_price(low_price) and low_price <= stop_price:
-                        exit_price_override = stop_price
-                    if exit_price_override is not None:
-                        _try_sell(sym, idx, reason, d_str, sold_today, exit_price_override)
-                        continue
-
-                # 固定止盈: 价格涨破止盈线触发
-                tp_pct = getattr(config, "take_profit_pct", None)
-                if tp_pct is not None:
-                    tp_line = entry_price * (1 + abs(float(tp_pct)))
-                    if _valid_price(tp_line):
-                        if _valid_price(open_price) and open_price >= tp_line:
-                            _try_sell(sym, idx, "take_profit", d_str, sold_today, open_price)
-                        elif _valid_price(high_price) and high_price >= tp_line:
-                            _try_sell(sym, idx, "take_profit", d_str, sold_today, tp_line)
-
-        def _process_entries(
-            d_str: str,
-            idxs: list[int],
-            sold_today: set[str],
-        ) -> None:
-            nonlocal cash
-            if max_positions <= 0:
-                return
-            candidates: list[tuple[int, str, float]] = []
-            for idx in idxs:
-                if not ent[idx]:
-                    continue
-                sym = str(panel_symbols[idx])
-                if sym in positions:
-                    continue
-                if sym in sold_today:
-                    _count("buy_same_day_reentry")
-                    continue
-                ok, block_reason = _can_buy(idx)
-                if not ok:
-                    _count(block_reason)
-                    continue
-                score = float(trade_scores[idx] or 0.0)
-                if score_min is not None and score < score_min:
-                    _count("buy_score_filter")
-                    continue
-                if score_max is not None and score > score_max:
-                    _count("buy_score_filter")
-                    continue
-                candidates.append((idx, sym, score))
-            if not candidates:
-                return
-            candidates.sort(key=lambda x: x[2], reverse=True)
-
-            slots = max_positions - len(positions)
-            if slots <= 0:
-                execution_stats["buy_no_slot"] += len(candidates)
-                return
-
-            selected = candidates[:slots]
-            market_value_before = _market_value()
-            account_equity_before_buy = cash + market_value_before
-            if account_equity_before_buy <= 0 or max_exposure_pct <= 0:
-                execution_stats["buy_exposure"] += len(selected)
-                return
-            target_position_value = account_equity_before_buy * max_exposure_pct / max_positions
-            max_exposure_value = account_equity_before_buy * max_exposure_pct
-            exposure_capacity = max_exposure_value - market_value_before
-            if exposure_capacity <= 0:
-                execution_stats["buy_exposure"] += len(selected)
-                return
-
-            weights = np.repeat(1 / len(selected), len(selected))
-            if config.position_sizing == "score_weight":
-                raw = np.array([max(x[2], 0.0) for x in selected], dtype=float)
-                if raw.sum() > 0:
-                    weights = raw / raw.sum()
-            policy_scale = 1.0
-            if config.position_sizing == "policy" and config.position_policy_compute is not None:
-                policy_returns: dict[str, np.ndarray] = {}
-                for idx, sym, _score in selected:
-                    # 窗口截止到入场信号日 (与评分同时刻); open_t+1 时成交行 idx 的
-                    # 前一行才是信号行 — 成交日 K 线对决策是未来数据。
-                    sig_idx = int(idx) - 1 if config.entry_fill == "open_t+1" else int(idx)
-                    lo = max(symbol_first_row.get(str(sym), 0), sig_idx - 59)
-                    closes = close_prices[lo : sig_idx + 1].astype(np.float64)
-                    finite = closes[np.isfinite(closes)]
-                    if finite.size >= 2:
-                        policy_returns[str(sym)] = np.diff(finite) / finite[:-1]
-                weights, policy_scale = _apply_position_policy(
-                    config,
-                    [(str(sym), float(score)) for _idx, sym, score in selected],
-                    policy_returns,
-                    trades,
-                    cash,
-                    account_equity_before_buy,
-                    peak,
-                    len(positions),
-                    execution_stats,
-                )
-            total_budget = min(cash, exposure_capacity, target_position_value * len(selected))
-            if policy_scale < 1.0:
-                total_budget = max(total_budget * policy_scale, 0.0)
-
-            for (idx, sym, _score), weight in zip(selected, weights, strict=False):
-                if len(positions) >= max_positions:
-                    _count("buy_no_slot")
-                    break
-                current_market_value = _market_value()
-                current_equity = cash + current_market_value
-                current_exposure_capacity = current_equity * max_exposure_pct - current_market_value
-                allocation = min(
-                    total_budget * float(weight),
-                    target_position_value,
-                    cash,
-                    current_exposure_capacity,
-                )
-                if allocation <= 0:
-                    _count("buy_exposure")
-                    continue
-                entry_price = _refill_price(idx, "buy", float(entry_prices[idx]))
-                shares = np.floor(allocation / (entry_price * (1 + buy_cost_pct)) / 100) * 100
-                entry_value = round(shares * entry_price * (1 + buy_cost_pct), 2)
-                if shares <= 0:
-                    _count("buy_lot_size")
-                    continue
-                if entry_value > cash + 1e-6:
-                    _count("buy_cash")
-                    continue
-                if entry_value > current_exposure_capacity + 1e-6:
-                    _count("buy_exposure")
-                    continue
-                cash = round(cash - entry_value, 2)
-                positions[sym] = {
-                    "symbol": sym,
-                    "name": str(names[idx] or ""),
-                    "entry_date": self._date_str(panel_dates[idx]),
-                    "entry_signal_date": entry_signal_dates[idx]
-                    or self._date_str(panel_dates[idx]),
-                    "entry_signal_id": _resolve_signal_id(panel, idx, entry_signal_ids),
-                    "entry_price": entry_price,
-                    "entry_value": entry_value,
-                    "shares": shares,
-                    "lots": shares / 100,
-                    "position_pct": entry_value / account_equity_before_buy
-                    if account_equity_before_buy > 0
-                    else 0.0,
-                    "entry_score": _score,
-                    "max_high": entry_price,
-                    "hold_days": 0,
-                    "pending_exit_reason": None,
-                    "pending_exit_signal_date": None,
-                    "blocked_exit_days": 0,
-                }
-
-        for d_idx, d_str in enumerate(all_dates):
-            if d_idx % 20 == 0:
-                if cancel_event is not None and cancel_event.is_set():
-                    logger.info("回测被用户取消 (第 %d/%d 天)", d_idx, len(all_dates))
-                    break
-                if progress_cb is not None:
-                    try:
-                        progress_cb(
-                            {
-                                "day": d_idx + 1,
-                                "total": len(all_dates),
-                                "date": str(d_str)[:10],
-                                "equity": round(cash + _market_value(), 2),
-                            }
-                        )
-                    except Exception:
-                        pass
-
-            idxs = date_to_indices[d_str]
-            row_by_symbol = {str(panel_symbols[i]): i for i in idxs}
-            sold_today: set[str] = set()
-
-            for pos in positions.values():
-                pos["hold_days"] += 1
-
-            # 统一执行顺序 (不分口径): 风控(止损/移动止损/止盈) → 计划出场(signal/max_hold/end) → 建仓。
-            # 风控是保护性离场, 必须最先; 计划出场次之; 建仓最后 (卖出释放的现金/仓位先用于满足新买)。
-            # 当天新建仓不会被风控误杀 (_process_risk_exits 跳过 entry_date == d_str 的仓位)。
-            _process_risk_exits(d_str, row_by_symbol, sold_today)
-            _process_scheduled_exits(d_idx, d_str, row_by_symbol, sold_today)
-            if d_idx < len(all_dates) - 1:
-                _process_entries(d_str, idxs, sold_today)
-
-            for sym, pos in positions.items():
-                idx = row_by_symbol.get(sym)
-                if idx is not None:
-                    hi = float(high_prices[idx])
-                    # close_t 且收盘价成交的当日建仓: 当日 high 在建仓之前, 不进
-                    # 移动止损峰值; minute_fill 细化 (盘中成交) 仍计入。
-                    legacy_intraday_entry = config.minute_fill and bool(minute_cache)
-                    if _valid_price(hi) and not (
-                        config.entry_fill == "close_t"
-                        and not legacy_intraday_entry
-                        and pos["entry_date"] == str(d_str)[:10]
-                    ):
-                        pos["max_high"] = max(float(pos.get("max_high", pos["entry_price"])), hi)
-
-            for i in idxs:
-                c = float(close_prices[i])
-                if c > 0 and np.isfinite(c):
-                    last_close[str(panel_symbols[i])] = c
-
-            market_value = _market_value()
-            equity = cash + market_value
-            peak = max(peak, equity)
-            dd = (equity - peak) / peak if peak > 0 else 0.0
-            exposure = market_value / equity if equity > 0 else 0.0
-            equity_curve.append(
-                {
-                    "date": d_str[:10],
-                    "value": round(float(equity), 2),
-                    "cash": round(float(cash), 2),
-                    "positions": len(positions),
-                    "exposure": round(float(exposure), 4),
-                }
-            )
-            drawdown_curve.append({"date": d_str[:10], "value": round(float(dd), 4)})
-
-        # 期末仍持仓 (含递延): 与矩阵路径同口径, 按最后一个价格有效日强制落账。
-        # 先取 pending 计数再清仓。
-        pending_exit_count = sum(1 for p in positions.values() if p.get("pending_exit_reason"))
-        trades_before_settlement = len(trades)
-        for sym in list(positions):
-            last_idx = None
-            for i in range(n - 1, -1, -1):
-                if str(panel_symbols[i]) == sym and _valid_price(exit_prices[i]):
-                    last_idx = i
-                    break
-            if last_idx is None:
-                continue
-            _sell(
-                sym,
-                last_idx,
-                str(positions[sym].get("pending_exit_reason") or "end"),
-                self._date_str(panel_dates[last_idx]),
-                set(),
-            )
-
-        if len(trades) > trades_before_settlement:
-            self._reconcile_terminal_curve(
-                [row["value"] for row in equity_curve],
-                [row["exposure"] for row in equity_curve],
-                equity_curve,
-                drawdown_curve,
-                initial_capital=config.initial_capital,
-                cash=cash,
-                market_value=_market_value(),
-                positions=len(positions),
-            )
-
-        stats = self._calc_portfolio_stats(equity_curve, trades, config.initial_capital)
-        stats["execution"] = execution_stats
-        stats["pending_exit_positions"] = pending_exit_count
-        stats["terminal_settlement_count"] = len(trades) - trades_before_settlement
-        per_symbol = self._calc_per_symbol(trades)
-        return SimResult(
-            equity_curve=equity_curve,
-            drawdown_curve=drawdown_curve,
-            trades=trades,
-            per_symbol_stats=per_symbol,
-            stats=stats,
+        matrix, rows, _ = prepared
+        return self._run_native_matrix(
+            matrix, config, progress_cb, cancel_event, SimulationOptions(), panel=rows,
         )
 
     @staticmethod

@@ -6,11 +6,28 @@ publish = false
 
 [lib]
 name = "_rust_match"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "tivelo-backtest"
+path = "src/main.rs"
+required-features = ["standalone"]
+
+[features]
+default = ["python"]
+python = ["dep:numpy", "dep:pyo3"]
+standalone = ["dep:arrow-array", "dep:chrono", "dep:parquet", "dep:rayon", "dep:serde", "dep:serde_json"]
 
 [dependencies]
-numpy = "0.27"
-pyo3 = { version = "0.27", features = ["extension-module"] }
+arrow-array = { version = "57.3", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
+num-bigint = "0.4"
+numpy = { version = "0.27", optional = true }
+parquet = { version = "57.3", default-features = false, features = ["arrow", "snap", "zstd"], optional = true }
+pyo3 = { version = "0.27", features = ["extension-module"], optional = true }
+rayon = { version = "1.11", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 
 [profile.release]
 lto = "thin"

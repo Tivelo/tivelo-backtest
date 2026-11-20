@@ -18,6 +18,7 @@ from tivelo_contracts.facts import BUSINESS_KEYS
 from tivelo_contracts.market import FeeQuote, PriceBounds, ReferencePrice
 from tivelo_contracts.protocols import DailyExecutionRules, PriceViewProvider
 
+from . import _rust_match as _native
 from .account import _POSITIVE, CashEquityAccount, ContinuousSubmission, _Order
 from .order_rules import bind_order_rules
 
@@ -305,17 +306,14 @@ class ContinuousLimitAdmission:
     def _trade_transaction(self, key: str):
         account = self._account
         event_start, ledger_start = len(account._events), len(account._ledger)
-        saved = account._cash, account._clock, account._funding_changed_at, account._pending.copy()
-        lots = account._lots.get(key)
+        saved = account._clock, account._funding_changed_at, account._pending.copy()
+        holdings = account._inventory.checkpoint(key)
         previous_match = account._last_trade_matches.get(key)
         try:
             yield
         except BaseException:
-            account._cash, account._clock, account._funding_changed_at, account._pending = saved
-            if lots is None:
-                account._lots.pop(key, None)
-            else:
-                account._lots[key] = lots
+            account._clock, account._funding_changed_at, account._pending = saved
+            account._inventory.restore(holdings)
             if previous_match is None:
                 account._last_trade_matches.pop(key, None)
             else:
@@ -427,7 +425,7 @@ class ContinuousLimitAdmission:
         confirmed_at: datetime,
     ) -> tuple[OrderEvent, ...]:
         account = self._account
-        at, liquidity = trade.event_at, trade.quantity
+        at = trade.event_at
         side = "buy" if trade.aggressor_side == "sell" else "sell"
         key = trade.instrument_id
 
@@ -499,49 +497,11 @@ class ContinuousLimitAdmission:
                 for event in account._events[event_start:fill_start]
             )
         free = account.snapshot(confirmed_at).cash[0].available
-        for order in sorted(orders, key=lambda o: o.raw_limit, reverse=side == "buy"):
-            price = order.raw_limit
-            quantity = min(liquidity, order.remaining_quantity)
-            fees = self._fee(instrument, side, quantity, price, at)
-            reserve = Decimal(0)
-            if side == "buy":
-                remainder = order.remaining_quantity - quantity
-                if remainder:
-                    reserve = (
-                        remainder * price + self._fee(instrument, side, remainder, price, at).total
-                    )
-            debit = fees.total + (fees.notional if side == "buy" else -fees.notional)
-            room = free + order.reserved_cash
-            if later_cash_change and debit + reserve > order.reserved_cash:
-                raise TiveloError(
-                    ErrorCode.DATA_CONFLICT,
-                    "Trade needs additional cash after a later account event",
-                )
-            if debit + reserve > room:
-                if debit + reserve <= room + later_buy_reserve:
-                    raise TiveloError(
-                        ErrorCode.DATA_CONFLICT, "Trade cash was reserved after execution"
-                    )
-                break
-            account._fill(
-                order,
-                instrument,
-                price,
-                fees,
-                confirmed_at,
-                self._rules,
-                quantity=quantity,
-                remaining_reserve=reserve,
-                filled_at=at,
-            )
-            balance = room - debit - reserve
-            if balance != free:
-                # Apply costs in execution order. Credits become usable at confirmation.
-                account._record_funding_change(confirmed_at if balance > free else at)
-            free = balance
-            liquidity -= quantity
-            if not liquidity:
-                break
+        ranked = sorted(orders, key=lambda o: o.raw_limit, reverse=side == "buy")
+        _native.match_continuous_orders(
+            self, ranked, instrument, trade, confirmed_at, free,
+            (later_cash_change, str(later_buy_reserve)),
+        )
         return tuple(account._events[fill_start:])
 
     def _fee(self, instrument, side, quantity, price, at) -> FeeQuote:

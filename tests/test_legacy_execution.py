@@ -3,6 +3,7 @@
 import json
 from dataclasses import asdict, replace
 from datetime import date
+from hashlib import sha256
 from threading import Event
 from types import SimpleNamespace
 
@@ -324,10 +325,8 @@ def test_shared_arrays_can_be_reused_across_trials_without_mutation():
 @pytest.mark.parametrize("mode", ["position", "full"])
 @pytest.mark.parametrize("fill", ["close_t", "open_t+1"])
 def test_rust_daily_matching_preserves_reference_results(monkeypatch, mode, fill):
-    from tivelo_backtest.legacy import simulator as execution
-
     native = pytest.importorskip("tivelo_backtest._rust_match")
-    name = "select_daily_entries" if mode == "position" else "present_bar_index"
+    name = "execute_matrix"
     implementation = getattr(native, name)
     calls = []
 
@@ -390,10 +389,25 @@ def test_rust_daily_matching_preserves_reference_results(monkeypatch, mode, fill
         payload["stats"].pop("statistics_ms", None)
         return payload, progress
 
-    accelerated = run_matching()
+    payload, progress = run_matching()
     assert calls
-    assert accelerated[0]["trades"]
-    monkeypatch.setattr(execution, "_rust_match", None)
-    assert json.dumps(run_matching(), sort_keys=True, default=str) == json.dumps(
-        accelerated, sort_keys=True, default=str,
-    )
+    assert payload["trades"]
+    encoded = json.dumps([payload, progress], sort_keys=True, default=str).encode()
+    # Output of the 80afd70 baseline, excluding elapsed-time metadata.
+    expected = {
+        ("position", "close_t"): "8072fd65c3c7c23d5bc3186c7deb00c97659e6c99cf8768ecbf457e75dcfe36f",
+        ("position", "open_t+1"): "e6dc5bfa9e2221cadc5ef145f667396bfaa16551c55964c0037ba4913985b8aa",
+        ("full", "close_t"): "43a5aca326d8a847a745107740b716f9b692d80b124d60dee612066c4024493a",
+        ("full", "open_t+1"): "3cd4c8da27027711d277ad04cbb7c5f075a85e8ccb2c4cdbd4776db1eb0cefb0",
+    }
+    assert sha256(encoded).hexdigest() == expected[mode, fill]
+
+
+def test_native_per_symbol_next_open_stays_within_each_symbol():
+    frame = panel(("600001.SH", "600002.SH"))
+    entries, exits = signals(2)
+    result = LegacySimulator().simulate(frame, entries, exits, config())
+    assert [(row.symbol, row.entry_date, row.exit_date) for row in result.trades] == [
+        ("600001.SH", DAYS[1], DAYS[3]),
+        ("600002.SH", DAYS[1], DAYS[3]),
+    ]

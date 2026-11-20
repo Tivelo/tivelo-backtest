@@ -20,15 +20,44 @@ uv pip install --find-links ../.wheelhouse -e ".[test,extensions]"
 uv run --no-sync pytest -q
 ```
 
-## 日线撮合加速
+## Rust 执行内核
 
-原生 wheel 中的 Rust 模块会筛选和排序日线组合的买入候选，并为独立候选回测一次性建立后续有效行情索引。成交、费用和持仓记账沿用兼容撮合实现。未加载原生模块以及分钟成交等场景走原有兼容路径。
+maturin 将 Rust 原生模块打进 Python wheel。组合回测、独立候选、旧版逐标的回测、分钟成交价计算、严格日线与连续交易的撮合和账户结算使用原生内核。严格账户沿用现有十进制契约，原始价格、交易规则及授权价格视图仍通过既有接口输入。
+
+Python 包保留公开调用接口、策略回调、数据读取、扩展加载和报告输出。源码开发时先用 maturin 构建或以可编辑方式安装，执行模块随 wheel 提供。
+
+## 纯 Rust 日线试验版
+
+可执行文件独立读取 Parquet、生成信号、准备矩阵、执行组合或独立候选回测，并向标准输出写入 JSON 报告。运行时无需 Python。Python wheel 也使用原生信号移位和可成交状态计算，并复用行情矩阵的轴索引。
 
 ```sh
-maturin build --release --locked --interpreter python3.11
+cargo build --release --locked --manifest-path rust/Cargo.toml --no-default-features --features standalone
+rust/target/release/tivelo-backtest request.json > result.json
 ```
 
-用匹配的 Python 版本和平台安装输出的 wheel。源码发布前应核对交付范围，本阶段的 wheel 用于验证。
+`request.json` 示例
+
+```json
+{
+  "data": "./daily-data",
+  "start": "2026-01-05",
+  "end": "2026-03-31",
+  "mode": "portfolio",
+  "matcher": {"matching": "open_t+1", "max_positions": 10, "max_hold_days": 5},
+  "strategy": {
+    "kind": "conditions",
+    "entry": [{"left": "close", "op": ">", "right": "field:close", "rightDays": 1}],
+    "exit": [{"left": "close", "op": "<", "right": "field:close", "rightDays": 1}],
+    "score": "volume"
+  }
+}
+```
+
+输入可以是单个 Parquet 文件，或按 `date=YYYY-MM-DD/*.parquet` 分区的目录。每行需要唯一的 `date`（Date32）和 `symbol`（字符串）以及 OHLC 数值。可选列包括成交量 `volume`、名称 `name`、封板标志 `signal_limit_up` 和 `signal_limit_down`。可用 `symbols` 筛选标的。复权以外的指标列由数据提供方准备。条件支持数值比较与每标的已观察记录的历史偏移，也可通过 `{"kind": "columns"}` 直接使用数据里的 `entry`、`exit` 和可选 `score`。
+
+默认 `price_view` 为 `{"mode": "as_stored"}`，直接使用已提供的价格。自行计算固定前复权或后复权时，输入原价 OHLC 与每根日线对应的正累积因子 `cumulative_factor`，并传入 `{"mode": "qfq", "anchor": "2026-03-31"}` 或相应的 `hfq`。以观察范围内的末端锚点做前复权，以初始锚点做后复权。引擎用当日因子除以锚点因子缩放四价，成交记录使用原价，成交量保持原值。
+
+试验版覆盖普通日线流程，使用兼容撮合的浮点与交易规则。严格时点快照、分钟回放、既有因子 DSL 和商业扩展走 Python wheel 的原有接口。
 
 ## 独立调用
 

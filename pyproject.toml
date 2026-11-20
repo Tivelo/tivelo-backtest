@@ -5,7 +5,7 @@ description = "Independent backtest simulation and shared matrix research kernel
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT AND PolyForm-Noncommercial-1.0.0"
-license-files = ["LICENSE", "LICENSE-MIT", "NOTICE"]
+license-files = ["LICENSE", "LICENSE-MIT", "LICENSE-NUM-BIGINT", "NOTICE"]
 dependencies = [
     "tivelo-contracts>=0.1.0a1,<0.2",
     "numpy>=1.24,<3",
