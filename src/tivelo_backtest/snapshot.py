@@ -343,42 +343,79 @@ class PortableSnapshotReader:
             record_type, as_of, before, after, price_basis=price_basis, dataset=dataset
         ))
 
+    def _fact_source(self, files):
+        if not self._prepared:
+            return pl.scan_parquet(list(files), glob=False, hive_partitioning=False)
+        if any(
+            path not in self._prepared or self._prepared[path][0] != identity
+            for path, identity in files.items()
+        ):
+            raise TiveloError(ErrorCode.SNAPSHOT_CORRUPT, "Prepared fact identity changed")
+        return pl.concat([self._prepared[path][1].lazy() for path in files], rechunk=False)
+
+    def _check_fact_files(self, files):
+        self._check_open()
+        try:
+            for path, identity in files.items():
+                if self._path(path.relative_to(self._root)) != path or _identity(path) != identity:
+                    raise TiveloError(
+                        ErrorCode.SNAPSHOT_CORRUPT, "Snapshot fact changed during query"
+                    )
+        except OSError as exc:
+            raise TiveloError(ErrorCode.SNAPSHOT_CORRUPT, "Snapshot fact could not be read") from exc
+
+    def _daily_history(self, query: BarQuery):
+        from ._daily_bar_history import DailyBarHistory
+
+        # The cursor retains decoded columns, indexes and validated bars.
+        # Stay within the ordinary prepared-fact budget for this extra cache.
+        rows = sum(
+            artifact.row_count
+            for version in self.datasets
+            if version.contents.record_type == "bar"
+            and version.contents.price_basis == query.price_basis
+            for artifact in version.contents.artifacts
+        )
+        if self._prepared_bytes + rows * 2048 > 256 * 1024 * 1024:
+            return None
+        files = self._files("bar", query.price_basis)
+        if not files:
+            return None
+        try:
+            facts = (
+                self._fact_source(files).filter(
+                    pl.col("instrument_id").is_in(query.instrument_ids)
+                    & (pl.col("timeframe") == query.timeframe)
+                    & (pl.col("bar_start") >= query.start)
+                    & (pl.col("bar_start") < query.end)
+                    & (pl.col("available_at") <= query.as_of)
+                )
+                .unique()
+                .collect(engine="streaming")
+            )
+            self._check_fact_files(files)
+            return DailyBarHistory(facts, lambda: self._check_fact_files(files))
+        except (OSError, pl.exceptions.PolarsError) as exc:
+            raise TiveloError(ErrorCode.SNAPSHOT_CORRUPT, "Snapshot bar history failed") from exc
+
     def _iter_query(self, record_type, as_of, before, after, *, price_basis=None, dataset=None, keep_effective_history=False):
         files = self._files(record_type, price_basis, dataset)
         if not files:
             return
         keys = [key for key in BUSINESS_KEYS[record_type] if key != "source_id"]
         try:
-            if self._prepared:
-                if any(
-                    path not in self._prepared or self._prepared[path][0] != identity
-                    for path, identity in files.items()
-                ):
-                    raise TiveloError(ErrorCode.SNAPSHOT_CORRUPT, "Prepared fact identity changed")
-                source = pl.concat(
-                    [self._prepared[path][1].lazy() for path in files], rechunk=False
-                )
-            else:
-                source = pl.scan_parquet(list(files), glob=False, hive_partitioning=False)
+            source = self._fact_source(files)
             latest = (
                 source.filter((pl.col("available_at") <= as_of) & before)
                 .unique()
-                .with_columns(
-                    pl.col("available_at").rank("dense", descending=True).over(keys).alias("_rank")
-                )
-                .filter(pl.col("_rank") == 1)
-                .drop("_rank")
+                .filter(pl.col("available_at") == pl.col("available_at").max().over(keys))
             )
             if record_type == "extension_value" and not keep_effective_history:
                 latest = latest.filter(
                     pl.col("effective_at") == pl.col("effective_at").max().over("instrument_id")
                 )
             latest = latest.collect(engine="streaming")
-            for path, identity in files.items():
-                if self._path(path.relative_to(self._root)) != path or _identity(path) != identity:
-                    raise TiveloError(
-                        ErrorCode.SNAPSHOT_CORRUPT, "Snapshot fact changed during query"
-                    )
+            self._check_fact_files(files)
             # Detect ambiguity before cancellation/effective/final filtering so a
             # hidden conflicting revision cannot make an old fact valid again.
             if latest.group_by(keys).len().filter(pl.col("len") > 1).height:

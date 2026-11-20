@@ -1,9 +1,12 @@
+from datetime import timedelta
+
 import polars as pl
 import pytest
-from test_daily import at, bar, factors, opening, security
+from test_daily import at, bar, case, factors, opening, security
 from test_snapshot import query, write_bundle
 from tivelo_contracts.data import EventQuery, HistoryQuery
 from tivelo_contracts.errors import ErrorCode, TiveloError
+from tivelo_contracts.execution import RunLock
 
 from tivelo_backtest.snapshot import PortableSnapshotReader
 
@@ -50,6 +53,54 @@ def test_prepared_queries_share_fact_buffers_and_preserve_as_of_selection(tmp_pa
     assert reader.prepared_fact_bytes == 0
 
 
+def test_daily_history_advances_and_reuses_visible_bars(tmp_path, monkeypatch):
+    root = tmp_path / "bundle"
+    base = bar(2, "10")
+    revision = bar(2, "12", available_at=at(4), ingested_at=at(4), revision_id="later")
+    reference, _ = write_bundle(root, bars=(base, revision, bar(3, "11")))
+    with PortableSnapshotReader(root) as reader:
+        history = reader._daily_history(query(6))
+        assert history is not None
+        monkeypatch.setattr(
+            pl, "scan_parquet", lambda *args, **kwargs: pytest.fail("history rescanned facts")
+        )
+        results = []
+        for day in (1, 2, 3, 4, 6):
+            cutoff = at(day, 8)
+            window = query(day, end=cutoff + timedelta(microseconds=1))
+            selected = history.at(cutoff)
+            assert selected == reference.bars(window)
+            results.append(selected)
+        assert results[1][0] is results[2][0]
+        assert results[3][0] is results[4][0]
+        assert results[3][0].revision_id == "later"
+        path = next((root / "datasets").rglob("*.parquet"))
+        path.write_bytes(path.read_bytes() + b"corrupt")
+        with pytest.raises(TiveloError) as error:
+            history.at(at(7, 8))
+        assert error.value.code == ErrorCode.SNAPSHOT_CORRUPT
+
+
+def test_daily_backtest_matches_reference_snapshot_reads(tmp_path, monkeypatch):
+    bars = (bar(2, "10"), bar(3, "10"), bar(6, "11"))
+    opens = tuple(opening(b.trading_date.day, str(b.open)) for b in bars)
+    runner, lock, memory, binding = case(bars=bars, openings=opens)
+    scopes = {version.contents.dataset_id: version.contents.scope for version in memory.datasets}
+    root = tmp_path / "bundle"
+    _, bundle = write_bundle(
+        root, bars=bars, openings=opens, instruments=(security(),), scopes=scopes
+    )
+    lock = RunLock.create(lock.contents.model_copy(update={
+        "snapshot": bundle.snapshot,
+        "spec": lock.contents.spec.model_copy(update={"snapshot_id": bundle.snapshot.snapshot_id}),
+    }))
+    with PortableSnapshotReader(root) as reader:
+        result = runner.run(lock, reader, binding)
+    monkeypatch.setattr(PortableSnapshotReader, "_daily_history", lambda *_: None)
+    with PortableSnapshotReader(root) as reader:
+        assert runner.run(lock, reader, binding) == result
+
+
 def test_prepared_selection_checks_conflicts_before_unfinished_filter(tmp_path):
     root = tmp_path / "bundle"
     write_bundle(root, bars=(bar(2, "10"), bar(2, "12", revision_id="conflict", is_final=False)))
@@ -57,6 +108,11 @@ def test_prepared_selection_checks_conflicts_before_unfinished_filter(tmp_path):
         reader.prepare(max_bytes=100000)
         with pytest.raises(TiveloError) as error:
             reader.bars(query())
+        assert error.value.code == ErrorCode.DATA_CONFLICT
+        history = reader._daily_history(query())
+        assert history is not None
+        with pytest.raises(TiveloError) as error:
+            history.at(query().as_of)
         assert error.value.code == ErrorCode.DATA_CONFLICT
 
 

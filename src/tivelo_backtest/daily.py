@@ -47,6 +47,8 @@ from tivelo_contracts.protocols import (
 from .account import CashEquityAccount, CashEquityPolicy
 from .controlled_fields import extension_observations
 from .order_rules import bind_order_rules
+from .price_views import StaticPriceView
+from .snapshot import PortableSnapshotReader
 
 VERIFIER_VERSION = "tivelo.strict.daily.v1"
 _MICROSECOND = timedelta(microseconds=1)
@@ -480,6 +482,23 @@ class DailyBacktest:
         observed_bar_clock = getattr(self.rules, "observed_bar_clock", False)
         # A market adapter can match native security calendars to a shared daily clock.
         matches_calendar = getattr(self.rules, "matches_calendar", None)
+        history_cursor = None
+        if (
+            type(reader) is PortableSnapshotReader
+            and type(self.price_view) is StaticPriceView
+            and spec.price_view.mode != "extension"
+        ):
+            last_decision = active_days[-1].close_at + timedelta(
+                seconds=spec.execution.decision_delay_seconds
+            )
+            history_cursor = reader._daily_history(BarQuery(
+                instrument_ids=spec.universe,
+                timeframe="1d",
+                start=days[0].open_at,
+                end=last_decision + _MICROSECOND,
+                as_of=last_decision,
+                price_basis="raw",
+            ))
         for index, day in enumerate(active_days):
             _check_cancelled(observer)
             # Actions are queried at this phase's information cutoff, then applied
@@ -541,19 +560,22 @@ class DailyBacktest:
             for key in changed:
                 last_prices.pop(key, None)
             securities = self._instruments(reader, spec, now)
-            history = tuple(
-                Bar.model_validate(b.model_dump())
-                for b in reader.bars(
-                    BarQuery(
-                        instrument_ids=spec.universe,
-                        timeframe="1d",
-                        start=days[0].open_at,
-                        end=now + _MICROSECOND,
-                        as_of=now,
-                        price_basis="raw",
+            if history_cursor is not None:
+                history = history_cursor.at(now)
+            else:
+                history = tuple(
+                    Bar.model_validate(b.model_dump())
+                    for b in reader.bars(
+                        BarQuery(
+                            instrument_ids=spec.universe,
+                            timeframe="1d",
+                            start=days[0].open_at,
+                            end=now + _MICROSECOND,
+                            as_of=now,
+                            price_basis="raw",
+                        )
                     )
                 )
-            )
             identities = {(b.instrument_id, b.bar_start) for b in history}
             if len(identities) != len(history):
                 _fail(ErrorCode.DATA_CONFLICT, "Daily history contains duplicate fact identities")
