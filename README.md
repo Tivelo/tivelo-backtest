@@ -1,14 +1,14 @@
 # Tivelo Backtest
 
-独立回测包（`0.1.0a1`）。共享矩阵、兼容撮合与统计实现从 TSP 提取，不导入 `app.*`、数据引擎、供应商 SDK 或市场包。历史数据与信号由调用方显式提供；分钟取数通过回调注入。实现与验收状态见项目 `docs/engine-platform/implementation-status.md`。
+独立回测包（`0.1.0a2`）。共享矩阵、兼容撮合与统计实现从 TSP 提取，不导入 `app.*`、数据引擎、供应商 SDK 或市场包。历史数据与信号由调用方显式提供；分钟取数通过回调注入。实现与验收状态见项目 `docs/engine-platform/implementation-status.md`。
 
 `legacy` 保留 `legacy.tsp.v1` 的成交、浮点数值、仓位回退及连续曲线记账口径。缺分钟数据时的旧降级、取消后的部分结果和期末处理仍属兼容行为，不能作为严格新任务的成功输出。新的精确账户内核位于 `account`，严格日线参考入口位于 `daily`；CLI、参数网格和滚动验证均调用同一入口。完整宿主接入与规模验收仍待完成。
 
 ## 许可
 
-Tivelo 权利人有权按本许可授权的引擎实现采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，按条款允许的非商业用途可免费使用。超出该许可范围的商用（如为营利业务内部使用，或集成到商业产品和服务）须先取得相应权利人的单独书面授权。教育机构、公益组织等的适用范围以许可证正文为准。
+**Tivelo 自有的回测引擎实现未经权利人单独书面授权不得商用。** 自有实现采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，按许可条款允许的用途可免费使用。教育机构、公益组织等的适用范围以许可证正文为准。
 
-源自 TSP 并按 MIT 复用的代码继续适用 [MIT 许可证及原版权声明](LICENSE-MIT)。此前已经授予的 MIT 权利继续有效，详见 [许可说明](NOTICE)。
+源自 TSP 并按 MIT 复用的代码继续适用 [MIT 许可证及原版权声明](LICENSE-MIT)。此前已经授予的 MIT 权利继续有效，详见 [许可说明](NOTICE)。wheel 的许可元数据列出随包分发的各项许可。
 
 ## 本地开发
 
@@ -19,6 +19,12 @@ uv venv --python 3.11
 uv pip install --find-links ../.wheelhouse -e ".[test,extensions]"
 uv run --no-sync pytest -q
 ```
+
+## 发布 Python wheel
+
+私有仓库中的 `.github/workflows/release.yml` 可以手动运行构建和安装测试。推送与 `pyproject.toml` 版本一致的 `v` 标签时，测试通过的八个 wheel 由同一发布任务上传 PyPI。目标为 Windows x64、macOS ARM64、Linux x64 和 Linux ARM64 的 CPython 3.11 与 3.12。
+
+首次发布需要配置 PyPI Trusted Publisher，绑定 `Tivelo/tivelo-backtest` 的 `release.yml` 和 `pypi` 环境。构建入口使用发布索引上的 `tivelo-contracts` 进行安装验证。
 
 ## Rust 执行内核
 

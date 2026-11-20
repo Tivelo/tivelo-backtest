@@ -1,10 +1,10 @@
 [project]
 name = "tivelo-backtest"
-version = "0.1.0a1"
+version = "0.1.0a2"
 description = "Independent backtest simulation and shared matrix research kernels"
 readme = "README.md"
 requires-python = ">=3.11"
-license = "MIT AND PolyForm-Noncommercial-1.0.0"
+license = "PolyForm-Noncommercial-1.0.0 AND MIT"
 license-files = ["LICENSE", "LICENSE-MIT", "LICENSE-NUM-BIGINT", "NOTICE"]
 dependencies = [
     "tivelo-contracts>=0.1.0a1,<0.2",

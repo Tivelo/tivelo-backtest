@@ -1,0 +1,154 @@
+name: Build and publish wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_only:
+        description: Compile and inspect wheels before dependency publication
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform.name }} / CPython ${{ matrix.python }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12']
+        platform:
+          - name: windows-x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            manylinux: 'off'
+          - name: macos-arm64
+            runner: macos-26
+            target: aarch64-apple-darwin
+            manylinux: 'off'
+          - name: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            manylinux: '2_28'
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            manylinux: '2_28'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify release tag
+        shell: python
+        run: |
+          import os
+          import tomllib
+          from pathlib import Path
+
+          ref = os.environ["GITHUB_REF"]
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          if ref.startswith("refs/tags/") and ref != f"refs/tags/v{version}":
+              raise SystemExit(f"{ref} differs from package version {version}")
+      - uses: PyO3/maturin-action@86b9d133d34bc1b40018696f782949dac11bd380 # v1.49.4
+        with:
+          maturin-version: v1.16.0
+          rust-toolchain: stable
+          target: ${{ matrix.platform.target }}
+          manylinux: ${{ matrix.platform.manylinux }}
+          args: >-
+            --release --locked --compatibility pypi --out dist
+            -i ${{ matrix.platform.manylinux == 'off' && 'python' || format('python{0}', matrix.python) }}
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheel-${{ matrix.platform.name }}-cp${{ matrix.python }}
+          path: dist/*.whl
+          if-no-files-found: error
+      - name: Verify wheel license metadata
+        shell: python
+        run: |
+          from email.parser import BytesParser
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheel, = Path("dist").glob("*.whl")
+          with ZipFile(wheel) as archive:
+              metadata_path, = [path for path in archive.namelist() if path.endswith(".dist-info/METADATA")]
+              metadata = BytesParser().parsebytes(archive.read(metadata_path))
+              expression = metadata.get("License-Expression", "")
+              if set(expression.split(" AND ")) != {"PolyForm-Noncommercial-1.0.0", "MIT"}:
+                  raise SystemExit(f"Unexpected license expression: {expression}")
+              license_files = {"LICENSE", "LICENSE-MIT", "LICENSE-NUM-BIGINT", "NOTICE"}
+              dist_info = metadata_path.removesuffix("/METADATA")
+              if any(f"{dist_info}/licenses/{file}" not in archive.namelist() for file in license_files):
+                  raise SystemExit("Missing wheel license files")
+      - name: Install and test the built wheel
+        if: github.event_name == 'push' || inputs.build_only != true
+        shell: python
+        run: |
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          wheel, = Path("dist").glob("*.whl")
+          subprocess.run(
+              [sys.executable, "-m", "pip", "install", "--only-binary=:all:", str(wheel), "pytest>=8,<10"],
+              check=True,
+          )
+          from tivelo_backtest import _rust_match
+          assert callable(_rust_match.execute_matrix)
+          subprocess.run(
+              [sys.executable, "-m", "pytest", "-q", "tests/test_legacy_execution.py",
+               "tests/test_shared_matrix.py", "tests/test_account.py"],
+              check=True,
+          )
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - name: Verify wheel set
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          actual = set()
+          wheels = list(Path("dist").iterdir())
+          for path in wheels:
+              name, wheel_version, python, abi, tags = path.stem.split("-")
+              if path.suffix != ".whl" or name != "tivelo_backtest" or version != wheel_version or python != abi:
+                  raise SystemExit(f"Unexpected artifact: {path.name}")
+              if tags == "win_amd64":
+                  platform = "windows-x64"
+              elif tags.startswith("macosx_") and tags.endswith("_arm64"):
+                  platform = "macos-arm64"
+              elif tags.startswith("manylinux") and tags.endswith(("_x86_64", "_aarch64")):
+                  platform = "linux-arm64" if tags.endswith("_aarch64") else "linux-x64"
+              else:
+                  raise SystemExit(f"Unexpected platform: {path.name}")
+              actual.add((platform, python))
+          expected = {
+              (platform, python)
+              for platform in ("windows-x64", "macos-arm64", "linux-x64", "linux-arm64")
+              for python in ("cp311", "cp312")
+          }
+          if len(wheels) != len(expected) or actual != expected:
+              raise SystemExit(f"Incomplete wheel matrix: {sorted(actual)}")
+      - uses: pypa/gh-action-pypi-publish@release/v1
