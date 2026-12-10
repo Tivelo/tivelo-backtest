@@ -12,7 +12,6 @@ import polars as pl
 from tivelo_contracts.errors import ErrorCode, TiveloError
 
 from .. import _rust_match
-
 from .minute_trigger import build_minute_exit_reference
 
 # Legacy payload identifier; no dynamic projection implementation lives here.
@@ -185,7 +184,13 @@ class MarketMatrix:
     # 逐格入场价覆盖 (time x asset, NaN=回退 open/close 惯例)。分钟策略回测用:
     # 信号在盘中第 m 根触发, 入场价 = 触发分钟收盘价, 而非当日开盘/收盘。
     entry_price: np.ndarray | None = None
+    # 逐格入场后当日剩余时段最高价 (time x asset, NaN=未单独提供)。分钟策略
+    # 回测用: 仅统计触发分钟之后(datetime > trigger)的盘中冲高, 避免把买入前
+    # 早盘高点计入移动止损/止盈峰值。
+    entry_post_high: np.ndarray | None = None
     price_scale: np.ndarray | None = None
+    # When set, opening-order fills carry their own quote and opening sellability.
+    opening_exit_blocked: np.ndarray | None = None
 
     def scale_at(self, time_id: int, asset_id: int) -> float:
         return 1.0 if self.price_scale is None else float(self.price_scale[time_id, asset_id])
@@ -408,6 +413,8 @@ def build_market_matrix_from_signals(
     reference_price: np.ndarray | None = None,
     minute_exit_trigger: bool = False,
     entry_price_override: np.ndarray | None = None,
+    entry_post_high: np.ndarray | None = None,
+    price_scale: np.ndarray | None = None,
 ) -> MarketMatrix:
     """Combine base data and strategy signals into the matcher input matrix."""
     if entry_delay_bars not in (0, 1) or exit_delay_bars not in (0, 1):
@@ -415,6 +422,8 @@ def build_market_matrix_from_signals(
     validate_signal_matrix(signals, market.shape)
     if entry_price_override is not None and entry_price_override.shape != market.shape:
         raise ValueError("entry_price_override shape does not match MarketDataMatrix")
+    if entry_post_high is not None and entry_post_high.shape != market.shape:
+        raise ValueError("entry_post_high shape does not match MarketDataMatrix")
 
     present = _present_matrix(market.open, market.high, market.low, market.close, market.volume)
     entry, entry_signal_time, entry_signal_code = _delay_signal_matrix(
@@ -471,6 +480,21 @@ def build_market_matrix_from_signals(
         exit_signal_code,
     )
 
+    copied_entry_price = (
+        np.array(entry_price_override, dtype=np.float32, copy=True)
+        if entry_price_override is not None
+        else None
+    )
+    copied_post_high = (
+        np.array(entry_post_high, dtype=np.float32, copy=True)
+        if entry_post_high is not None
+        else None
+    )
+    if copied_entry_price is not None:
+        _make_read_only(copied_entry_price)
+    if copied_post_high is not None:
+        _make_read_only(copied_post_high)
+
     return MarketMatrix(
         timestamps=market.timestamps,
         timestamp_labels=market.timestamp_labels,
@@ -495,12 +519,9 @@ def build_market_matrix_from_signals(
         exit_signal_code=exit_signal_code,
         entry_signal_ids=signals.entry_signal_ids,
         exit_signal_ids=signals.exit_signal_ids,
-        price_scale=market.fields.get(LEGACY_PRICE_SCALE),
-        entry_price=(
-            np.array(entry_price_override, dtype=np.float32, copy=True)
-            if entry_price_override is not None
-            else None
-        ),
+        price_scale=price_scale if price_scale is not None else market.fields.get(LEGACY_PRICE_SCALE),
+        entry_price=copied_entry_price,
+        entry_post_high=copied_post_high,
     )
 
 
@@ -514,6 +535,8 @@ def build_market_matrix(
     entry_signal_ids: list[str] | None = None,
     exit_signal_ids: list[str] | None = None,
     minute_exit_trigger: bool = False,
+    extra_fields: set[str] | frozenset[str] = (),
+    price_scale_keys: tuple[str, ...] = (LEGACY_PRICE_SCALE,),
 ) -> MarketMatrix:
     """Backward-compatible long-panel boundary used by legacy/Polars strategies."""
     if panel.is_empty():
@@ -522,6 +545,7 @@ def build_market_matrix(
         panel,
         entry_signal_ids=entry_signal_ids,
         exit_signal_ids=exit_signal_ids,
+        extra_fields=extra_fields,
     )
     score = (
         panel.get_column("score")
@@ -536,6 +560,7 @@ def build_market_matrix(
         entry_delay_bars=entry_delay_bars,
         exit_delay_bars=exit_delay_bars,
         minute_exit_trigger=minute_exit_trigger,
+        price_scale_keys=price_scale_keys,
     )
 
 
@@ -569,6 +594,7 @@ def encode_panel_matrix(
     *,
     entry_signal_ids: list[str] | None = None,
     exit_signal_ids: list[str] | None = None,
+    extra_fields: set[str] | frozenset[str] = (),
 ) -> PanelMatrixEncoding:
     """编码面板的参数无关半边: 行情矩阵 + 轴 id + 信号码矩阵。
 
@@ -577,8 +603,9 @@ def encode_panel_matrix(
     if panel.is_empty():
         raise ValueError("cannot build MarketDataMatrix from an empty panel")
     axes = _encode_axes(panel)
+    wanted = ({"ma5", "ma10", "ma20", LEGACY_PRICE_SCALE} | set(extra_fields)) & set(panel.columns)
     market = _build_market_data_matrix(
-        panel, axes, {"ma5", "ma10", "ma20", LEGACY_PRICE_SCALE} & set(panel.columns), None,
+        panel, axes, wanted, None,
     )
     _, _, _, time_id, asset_id = axes
     shape = market.shape
@@ -618,6 +645,7 @@ def build_market_matrix_from_encoding(
     entry_delay_bars: int = 0,
     exit_delay_bars: int = 0,
     minute_exit_trigger: bool = False,
+    price_scale_keys: tuple[str, ...] = (LEGACY_PRICE_SCALE,),
 ) -> MarketMatrix:
     """共享编码 + 参数相关的 score/entry/exit → MarketMatrix (优化器试算路径)。
 
@@ -659,12 +687,18 @@ def build_market_matrix_from_encoding(
         entry_signal_ids=encoding.entry_signal_ids,
         exit_signal_ids=encoding.exit_signal_ids,
     )
+    resolved_scale = None
+    for key in price_scale_keys:
+        if key in encoding.market.fields:
+            resolved_scale = encoding.market.fields[key]
+            break
     return build_market_matrix_from_signals(
         encoding.market,
         signals,
         entry_delay_bars=entry_delay_bars,
         exit_delay_bars=exit_delay_bars,
         minute_exit_trigger=minute_exit_trigger,
+        price_scale=resolved_scale,
     )
 
 

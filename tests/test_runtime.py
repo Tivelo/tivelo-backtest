@@ -1,8 +1,10 @@
 import json
+import os
 import shutil
 import sys
 from email.message import Message
 from importlib import metadata
+from pathlib import Path
 
 import pytest
 from tivelo_contracts.errors import ErrorCode, TiveloError
@@ -224,7 +226,9 @@ def test_frozen_lock_follows_deployed_image_and_ignores_adjacent_user_data(tmp_p
     native.write_bytes(b"modified")
     assert _frozen_image()[0] == first[0]
     assert _frozen_image()[1] != first[1]
+    modified = native.stat()
     native.write_bytes(b"original")
+    os.utime(native, ns=(modified.st_atime_ns, modified.st_mtime_ns))
     assert _frozen_image() == first
 
 
@@ -241,7 +245,7 @@ def test_frozen_macos_bundle_links_bind_targets_and_reject_external_content(tmp_
     (resources / "preset.json").write_text("v1")
     link = internal / "preset.json"
     try:
-        link.symlink_to("../Resources/preset.json")
+        link.symlink_to(Path("..") / "Resources" / "preset.json")
     except OSError:
         pytest.skip("symbolic links unavailable")
     monkeypatch.setattr(sys, "_MEIPASS", str(internal), raising=False)
@@ -250,6 +254,6 @@ def test_frozen_macos_bundle_links_bind_targets_and_reject_external_content(tmp_
     (resources / "preset.json").write_text("v2")
     assert before != _frozen_image()
     link.unlink()
-    link.symlink_to(tmp_path)
+    link.symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(TiveloError, match="leaves its image"):
         _frozen_image()

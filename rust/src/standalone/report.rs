@@ -433,7 +433,14 @@ fn portfolio(
     }
 }
 
-fn independent(report: &mut Report<'_>, count: usize, returns: &Returns, options: &ReportOptions) {
+fn independent(
+    report: &mut Report<'_>,
+    count: usize,
+    output: &Output,
+    dates: &[String],
+    returns: &Returns,
+    options: &ReportOptions,
+) {
     report.stats = json!({
         "mode": "full",
         "full_kind": "candidate_execution",
@@ -444,47 +451,85 @@ fn independent(report: &mut Report<'_>, count: usize, returns: &Returns, options
         report.stats["error"] = json!("no executable trades");
         return;
     }
-    let mut by_date: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
-    for trade in &report.trades {
-        by_date
-            .entry(trade.exit_date)
-            .or_default()
-            .push(trade.pnl_pct);
-    }
     let mut equity = 1.0;
     let mut peak = 1.0_f64;
-    let mut daily = Vec::with_capacity(by_date.len());
-    let mut equities = Vec::with_capacity(by_date.len());
-    for (date, pnls) in by_date {
-        let value = mean(&pnls);
+    let mut maxdd = 0.0_f64;
+    let mut daily = Vec::with_capacity(output.daily_portfolio.len());
+    let mut active_days = 0usize;
+    for &(day_idx, value, positions) in &output.daily_portfolio {
+        if positions > 0 {
+            active_days += 1;
+        }
         daily.push(value);
         equity *= 1.0 + value;
         peak = peak.max(equity);
-        let equity_value = rounded(equity, 4);
-        equities.push(equity_value);
+        let dd = if peak > 0.0 {
+            (equity - peak) / peak
+        } else {
+            0.0
+        };
+        maxdd = maxdd.min(dd);
         if options.include_curves {
+            let date = &dates[day_idx];
+            report
+                .equity_curve
+                .push(json!({"date": date, "value": rounded(equity, 4), "positions": positions}));
+            report
+                .drawdown_curve
+                .push(json!({"date": date, "value": rounded(dd, 4)}));
+        }
+    }
+    if output.daily_portfolio.is_empty() {
+        let mut by_date: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+        for trade in &report.trades {
+            by_date
+                .entry(trade.exit_date)
+                .or_default()
+                .push(trade.pnl_pct);
+        }
+        active_days = by_date.len();
+        for (date, pnls) in by_date {
+            let value = mean(&pnls);
+            daily.push(value);
+            equity *= 1.0 + value;
+            peak = peak.max(equity);
             let dd = if peak > 0.0 {
-                rounded((equity - peak) / peak, 4)
+                (equity - peak) / peak
             } else {
                 0.0
             };
-            report
-                .equity_curve
-                .push(json!({"date": date, "value": equity_value, "positions": pnls.len()}));
-            report
-                .drawdown_curve
-                .push(json!({"date": date, "value": dd}));
+            maxdd = maxdd.min(dd);
+            if options.include_curves {
+                report
+                    .equity_curve
+                    .push(json!({"date": date, "value": rounded(equity, 4), "positions": pnls.len()}));
+                report
+                    .drawdown_curve
+                    .push(json!({"date": date, "value": rounded(dd, 4)}));
+            }
         }
     }
     let (sharpe, sortino) = ratios(&daily);
-    let total_return = equities.last().copied().unwrap_or(1.0) - 1.0;
-    let maxdd = drawdown(equities, f64::NEG_INFINITY);
+    let total_return = equity - 1.0;
+    let annual = if total_return <= -1.0 {
+        Some(total_return)
+    } else {
+        let log_annual = total_return.ln_1p() * (252.0 / daily.len().max(1) as f64);
+        (log_annual.abs() < 700.0).then(|| log_annual.exp_m1())
+    };
+    let calmar = match annual {
+        Some(val) if maxdd.abs() > 0.001 => rounded(val / maxdd.abs(), 2),
+        _ => 0.0,
+    };
+    if active_days == 0 {
+        active_days = daily.len();
+    }
     let stats = report.stats.as_object_mut().expect("stats object");
     stats.extend([
         ("n_days".into(), json!(daily.len())),
         (
             "avg_daily_candidates".into(),
-            json!(rounded(report.trades.len() as f64 / daily.len() as f64, 1)),
+            json!(rounded(report.trades.len() as f64 / active_days.max(1) as f64, 1)),
         ),
         ("avg_return".into(), json!(rounded(returns.avg, 4))),
         ("median_return".into(), json!(rounded(returns.median, 4))),
@@ -494,9 +539,11 @@ fn independent(report: &mut Report<'_>, count: usize, returns: &Returns, options
         ("worst".into(), json!(rounded(returns.worst, 4))),
         ("avg_duration".into(), json!(rounded(returns.duration, 1))),
         ("total_return".into(), json!(rounded(total_return, 4))),
+        ("annual_return".into(), json!(annual.map(|v| rounded(v, 4)))),
         ("max_drawdown".into(), json!(rounded(maxdd, 4))),
         ("sharpe".into(), json!(sharpe)),
         ("sortino".into(), json!(sortino)),
+        ("calmar".into(), json!(calmar)),
     ]);
     if options.include_return_distribution {
         report.stats["return_distribution"] = json!(returns.distribution());
@@ -522,7 +569,7 @@ pub(super) fn build<'a>(
         .collect();
     let returns = Returns::from_trades(&report.trades);
     match candidate_count {
-        Some(count) => independent(&mut report, count, &returns, options),
+        Some(count) => independent(&mut report, count, &output, dates, &returns, options),
         None => portfolio(
             &mut report,
             &output,

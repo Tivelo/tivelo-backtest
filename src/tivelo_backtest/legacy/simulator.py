@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -114,8 +115,8 @@ def _apply_position_policy(
 class MatcherConfig:
     # matching 为向后兼容入口: 仅传 matching 时, entry_fill/exit_fill 都取 matching 的值。
     # 显式传入 entry_fill/exit_fill 时以二者为准 (允许建仓/清仓口径不同)。
-    matching: Literal["close_t", "open_t+1"] = "close_t"
-    entry_fill: Literal["close_t", "open_t+1"] | None = None
+    matching: Literal["close_t", "open_t", "open_t+1"] = "close_t"
+    entry_fill: Literal["close_t", "open_t", "open_t+1"] | None = None
     exit_fill: Literal["close_t", "open_t+1", "signal_next_minute"] | None = None
     # 成本模型: 优先使用拆分口径 (佣金双边 + 印花税仅卖出 + 滑点双边)。
     # 未设 commission_pct 时回退到 fees_pct 作为双边佣金 (向后兼容, 无印花税)。
@@ -140,6 +141,15 @@ class MatcherConfig:
     # 这两个字段不参与任何缓存键/序列化。
     position_policy_compute: Callable[..., object] | None = None
     position_policy_params: dict | None = None
+    # 候选排序方向: 默认 True (高分优先, descending); 若策略 META["descending"]=False
+    # (如市值/PE 越低分越优) 则按低分优先, 避免默认反向选到最差标的。
+    score_descending: bool = True
+    # 交易真实性与风控准确性开关:
+    # - hold_limit_up: 涨停锁仓。开启后, 已知一字涨停不开盘卖飞固定止盈;
+    #   close_t 收盘封板不触发收盘止盈或 max_hold (延后至开板)。
+    # - take_profit_mode: 固定止盈触发时机 ("intraday" 盘中触及即走 / "close" 尾盘确认)。
+    hold_limit_up: bool = False
+    take_profit_mode: Literal["intraday", "close"] = "intraday"
     # 分钟K精确成交: 开启后, 信号触发日的成交价用当日分钟K优化
     # (有参考线→穿越价, 无参考线→VWAP)。数据缺失时降级为日K口径。
     minute_fill: bool = False
@@ -152,6 +162,11 @@ class MatcherConfig:
             self.entry_fill = self.matching
         if self.exit_fill is None:
             self.exit_fill = self.matching
+
+    def refines_daily_fill(self, side: str) -> bool:
+        """只有次日开盘(open_t+1)买/卖才由分钟K微调成交价; close_t 锁定收盘价, open_t 锁定开盘价。"""
+        timing = self.entry_fill if side == "buy" else self.exit_fill
+        return self.minute_fill and timing == "open_t+1"
 
     def _commission_pct(self) -> float:
         # commission_pct 显式给出时优先, 否则回退 fees_pct (向后兼容双边佣金)。
@@ -263,7 +278,11 @@ class LegacySimulator:
             (ent.astype(np.uint8), ext.astype(np.uint8)),
             index.astype(np.uintp, copy=False),
             len(symbols),
-            (config.entry_fill == "open_t+1", config.exit_fill == "open_t+1"),
+            (
+                config.entry_fill == "open_t+1",
+                config.exit_fill == "open_t+1",
+                config.entry_fill in ("open_t", "open_t+1"),
+            ),
             (config.stop_loss_pct, config.max_hold_days, config.buy_cost_pct() + config.sell_cost_pct()),
         )
         trades = []
@@ -343,7 +362,7 @@ class LegacySimulator:
     @staticmethod
     def _resolve_entry_prices(matrix: MarketMatrix, config: MatcherConfig) -> np.ndarray:
         """入场价矩阵: 分钟策略的逐格覆盖有限值处优先, 否则按 open/close 惯例。"""
-        base = matrix.open if config.entry_fill == "open_t+1" else matrix.close
+        base = matrix.open if config.entry_fill in ("open_t", "open_t+1") else matrix.close
         if matrix.entry_price is None:
             return base
         return np.where(np.isfinite(matrix.entry_price), matrix.entry_price, base)
@@ -384,6 +403,8 @@ class LegacySimulator:
                 }
 
         def minute_price(day, asset, cell, kind):
+            if kind in ("buy", "sell") and not config.refines_daily_fill(kind):
+                return None
             rows = minutes.get((matrix.symbols[asset], dates[day]))
             if rows is None:
                 return None
@@ -471,12 +492,21 @@ class LegacySimulator:
             progress=progress if progress_cb is not None else None,
             minute_price=minute_price if minutes else None,
             policy=policy if use_policy else None,
-            rank=partial(sorted, key=itemgetter(2), reverse=True),
+            rank=partial(sorted, key=itemgetter(2), reverse=config.score_descending),
         )
         # The fast path borrows contiguous float32/float64 arrays in place.
         # Normalize only externally constructed matrices with different layouts.
         fields = {}
-        for name in ("open", "high", "low", "close", "score", "entry_price", "price_scale"):
+        for name in (
+            "open",
+            "high",
+            "low",
+            "close",
+            "score",
+            "entry_price",
+            "entry_post_high",
+            "price_scale",
+        ):
             array = getattr(matrix, name)
             if array is not None:
                 dtype = array.dtype if array.dtype in (np.dtype("f4"), np.dtype("f8")) else np.float64
@@ -493,6 +523,12 @@ class LegacySimulator:
                 normalized = np.require(array, dtype=dtype, requirements=("C", "A"))
                 if normalized is not array:
                     fields[name] = normalized
+        if matrix.opening_exit_blocked is not None:
+            normalized = np.require(
+                matrix.opening_exit_blocked, dtype=np.uint8, requirements=("C", "A")
+            )
+            if normalized is not matrix.opening_exit_blocked:
+                fields["opening_exit_blocked"] = normalized
 
         working = replace(matrix, **fields) if fields else matrix
         limits = (
@@ -506,8 +542,13 @@ class LegacySimulator:
         )
         trades = [trade(row) for row in output["trades"]]
         if raw_candidates is not None:
+            daily_portfolio = [(dates[day], ret, slots) for day, ret, slots in output["daily_portfolio"]]
             result = self._calc_independent_candidate_result(
-                trades, raw_candidates, output["counts"], options=options,
+                trades,
+                raw_candidates,
+                output["counts"],
+                options=options,
+                daily_portfolio=daily_portfolio,
             )
         else:
             curve = output["curve"]
@@ -673,7 +714,7 @@ class LegacySimulator:
         options: SimulationOptions | None = None,
     ) -> SimResult:
         """Run the production matcher on a prebuilt MarketMatrix."""
-        if not matrix.entry.any():
+        if matrix.opening_exit_blocked is None and not matrix.entry.any():
             return self._empty_result()
         return self._simulate_portfolio_matrix(matrix, config, progress_cb, cancel_event, options)
 
@@ -827,6 +868,7 @@ class LegacySimulator:
         samples = rng.choice(pnls, size=(eff_sims, n), replace=True)
         equity = np.cumprod(1.0 + samples, axis=1)
         peak = np.maximum.accumulate(equity, axis=1)
+        np.maximum(peak, 1.0, out=peak)
         dd = (equity - peak) / peak
         maxdds = dd.min(axis=1)
         return {
@@ -975,14 +1017,56 @@ class LegacySimulator:
         return sorted(result, key=lambda x: x["total_return"], reverse=True)
 
     @staticmethod
+    def _fallback_independent_daily_series(
+        trades: list[TradeRecord],
+    ) -> list[tuple[str, float, int]]:
+        """Decompose multi-day closed trades across their holding window when no price ledger exists."""
+        ordered_dates = sorted(
+            {
+                d
+                for t in trades
+                for d in (str(t.entry_date)[:10], str(t.exit_date)[:10])
+            }
+        )
+        date_to_idx = {d: i for i, d in enumerate(ordered_dates)}
+        ret_sum = np.zeros(len(ordered_dates), dtype=np.float64)
+        counts = np.zeros(len(ordered_dates), dtype=np.int64)
+        min_idx: int | None = None
+        max_idx: int | None = None
+
+        for t in trades:
+            exit_idx = date_to_idx[str(t.exit_date)[:10]]
+            d = max(int(t.duration or 1), 1)
+            start_idx = max(0, exit_idx - d + 1)
+            span = exit_idx - start_idx + 1
+            safe_pnl = max(float(t.pnl_pct), -0.9999)
+            daily_r = safe_pnl if span == 1 else (1.0 + safe_pnl) ** (1.0 / span) - 1.0
+            ret_sum[start_idx : exit_idx + 1] += daily_r
+            counts[start_idx : exit_idx + 1] += 1
+            if min_idx is None or start_idx < min_idx:
+                min_idx = start_idx
+            if max_idx is None or exit_idx > max_idx:
+                max_idx = exit_idx
+
+        if min_idx is None or max_idx is None:
+            return []
+        series: list[tuple[str, float, int]] = []
+        for idx in range(min_idx, max_idx + 1):
+            cnt = int(counts[idx])
+            ret = max(float(ret_sum[idx]) / cnt, -0.9999) if cnt > 0 else 0.0
+            series.append((ordered_dates[idx], ret, cnt))
+        return series
+
+    @staticmethod
     def _calc_independent_candidate_result(
         trades: list[TradeRecord],
         n_candidates: int,
         execution_stats: dict[str, int],
         *,
         options: SimulationOptions | None = None,
+        daily_portfolio: list[tuple[str, float, int]] | None = None,
     ) -> SimResult:
-        """全量独立候选统计：按每个候选样本的实际执行收益聚合。"""
+        """全量独立候选统计：按每日在持仓位等权核算组合曲线，并汇总逐笔样本表现。"""
         options = options or SimulationOptions()
         if not trades:
             return SimResult(
@@ -1007,32 +1091,30 @@ class LegacySimulator:
         avg_win = float(np.mean(wins)) if len(wins) else 0.0
         avg_loss = abs(float(np.mean(losses))) if len(losses) else 0.0
 
-        # 按退出日聚合已实现样本收益, 构造“样本收益曲线”。它不是账户净值。
-        daily_returns: dict[str, list[float]] = {}
-        for t in trades:
-            daily_returns.setdefault(str(t.exit_date)[:10], []).append(float(t.pnl_pct))
+        daily_rows = (
+            daily_portfolio
+            if daily_portfolio is not None
+            else LegacySimulator._fallback_independent_daily_series(trades)
+        )
 
         equity_curve: list[dict] = []
         drawdown_curve: list[dict] = []
-        equity_values: list[float] = []
         equity = 1.0
         peak = 1.0
+        max_drawdown = 0.0
         daily_avg: list[float] = []
-        for d_str in sorted(daily_returns.keys()):
-            values = daily_returns[d_str]
-            avg_ret = float(np.mean(values)) if values else 0.0
+        for d_str, avg_ret, positions in daily_rows:
             daily_avg.append(avg_ret)
-            equity *= 1 + avg_ret
+            equity *= 1.0 + avg_ret
             peak = max(peak, equity)
             dd = (equity - peak) / peak if peak > 0 else 0.0
-            equity_value = round(float(equity), 4)
-            equity_values.append(equity_value)
+            max_drawdown = min(max_drawdown, dd)
             if options.include_curves:
                 equity_curve.append(
                     {
                         "date": d_str,
-                        "value": equity_value,
-                        "positions": len(values),
+                        "value": round(float(equity), 4),
+                        "positions": int(positions),
                     }
                 )
                 drawdown_curve.append(
@@ -1043,24 +1125,33 @@ class LegacySimulator:
                 )
 
         statistics_started = time.perf_counter()
-        values = np.array(equity_values, dtype=float)
-        total_return = float(values[-1] - 1.0) if len(values) else 0.0
-        peaks = np.maximum.accumulate(values) if len(values) else np.array([])
-        drawdowns = values / peaks - 1 if len(values) else np.array([])
-        max_drawdown = float(drawdowns.min()) if len(drawdowns) else 0.0
+        total_return = equity - 1.0
+        annual_return: float | None
+        if total_return <= -1.0:
+            annual_return = total_return
+        else:
+            log_annual = math.log1p(total_return) * (252.0 / max(len(daily_avg), 1))
+            annual_return = math.expm1(log_annual) if abs(log_annual) < 700.0 else None
+
         daily = np.array(daily_avg, dtype=float)
         # 样本标准差 (ddof=1), 与主流回测库惯例一致
         _std = float(np.std(daily, ddof=1)) if len(daily) > 1 else 0.0
         sharpe = float(np.mean(daily) / _std * np.sqrt(252)) if _std > 0 else 0.0
         sortino = LegacySimulator._sortino_ratio(daily)
+        calmar = (
+            round(float(annual_return / abs(max_drawdown)), 2)
+            if annual_return is not None and abs(max_drawdown) > 0.001
+            else 0.0
+        )
 
+        active_days = sum(1 for _, _, pos in daily_rows if pos > 0) or len(daily_rows)
         stats = {
             "mode": "full",
             "full_kind": "candidate_execution",
             "n_candidates": int(n_candidates),
             "n_trades": int(len(trades)),
-            "n_days": int(len(daily_returns)),
-            "avg_daily_candidates": round(float(len(trades) / max(len(daily_returns), 1)), 1),
+            "n_days": int(len(daily_rows)),
+            "avg_daily_candidates": round(float(len(trades) / max(active_days, 1)), 1),
             "avg_return": round(float(np.mean(pnls)), 4),
             "median_return": round(float(np.median(pnls)), 4),
             "win_rate": round(float(len(wins) / len(pnls)), 4) if len(pnls) else 0.0,
@@ -1069,9 +1160,13 @@ class LegacySimulator:
             "worst": round(float(np.min(pnls)), 4),
             "avg_duration": round(float(np.mean(durations)), 1) if len(durations) else 0.0,
             "total_return": round(float(total_return), 4),
+            "annual_return": round(float(annual_return), 4)
+            if annual_return is not None
+            else None,
             "max_drawdown": round(float(max_drawdown), 4),
             "sharpe": round(float(sharpe), 2),
             "sortino": round(float(sortino), 2) if sortino is not None else None,
+            "calmar": calmar,
             "execution": execution_stats,
         }
         if options.include_return_distribution:

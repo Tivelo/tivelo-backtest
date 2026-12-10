@@ -129,6 +129,7 @@ pub(crate) struct Market<'a> {
     low: Floats<'a>,
     close: Floats<'a>,
     entry_prices: Option<Floats<'a>>,
+    entry_post_high: Option<Floats<'a>>,
     scales: Option<Floats<'a>>,
     score: Floats<'a>,
     entry: Cow<'a, [u8]>,
@@ -136,6 +137,7 @@ pub(crate) struct Market<'a> {
     tradable: Cow<'a, [u8]>,
     limit_up: Cow<'a, [u8]>,
     limit_down: Cow<'a, [u8]>,
+    opening_exit_blocked: Option<Cow<'a, [u8]>>,
     entry_day: Cow<'a, [i32]>,
     exit_day: Cow<'a, [i32]>,
     entry_code: Cow<'a, [i16]>,
@@ -187,7 +189,7 @@ impl<'a> Market<'a> {
                 return price;
             }
         }
-        if config.open_entry {
+        if config.entries_at_open {
             self.open.at(cell)
         } else {
             self.close.at(cell)
@@ -237,7 +239,22 @@ impl<'a> Market<'a> {
         max - min <= (prices[3].abs() * 1e-4).max(0.01 * self.scale(cell))
     }
 
+    fn one_price_limit_up(&self, cell: usize) -> bool {
+        self.limit_up[cell] != 0 && self.one_price(cell)
+    }
+
+    fn one_price_limit_down(&self, cell: usize) -> bool {
+        self.limit_down[cell] != 0 && self.one_price(cell)
+    }
+
     fn buy_block(&self, cell: usize, config: &Config) -> Option<&'static str> {
+        if self.opening_exit_blocked.is_some() {
+            let valid = self
+                .entry_prices
+                .as_ref()
+                .is_some_and(|p| valid_price(p.at(cell)));
+            return (!valid).then_some("buy_invalid_price");
+        }
         if self.tradable[cell] == 0 {
             Some("buy_suspended")
         } else if !valid_price(self.entry_price(cell, config)) {
@@ -254,35 +271,47 @@ impl<'a> Market<'a> {
         cell: usize,
         config: &Config,
         price_override: Option<f64>,
+        intraday_override: bool,
     ) -> Option<&'static str> {
+        if let Some(blocked) = &self.opening_exit_blocked {
+            if !valid_price(self.exit_price(cell, config)) {
+                return Some("sell_suspended");
+            }
+            return (blocked[cell] != 0).then_some("sell_limit_down");
+        }
         if self.tradable[cell] == 0 {
             Some("sell_suspended")
         } else if !valid_price(price_override.unwrap_or_else(|| self.exit_price(cell, config))) {
             Some("sell_invalid_price")
         } else if self.limit_down[cell] != 0
-            && ((price_override.is_none() && config.close_exit) || self.one_price(cell))
+            && (price_override.is_none() || !intraday_override)
+            && (!intraday_override || config.close_exit)
         {
+            Some("sell_limit_down")
+        } else if self.one_price_limit_down(cell) {
             Some("sell_limit_down")
         } else {
             None
         }
     }
 
-    fn intraday_entry(&self, cell: usize, hooks: &Hooks<'_>) -> bool {
+    fn intraday_entry(&self, cell: usize) -> bool {
         self.entry_prices
             .as_ref()
             .is_some_and(|p| p.at(cell).is_finite())
-            || hooks.minute_price.is_some()
     }
 }
 
 pub(crate) struct Config {
-    pub(crate) open_entry: bool,
+    pub(crate) entries_at_open: bool,
     pub(crate) close_entry: bool,
     pub(crate) open_exit: bool,
     pub(crate) close_exit: bool,
     pub(crate) minute_trigger: bool,
     pub(crate) minute_fill: bool,
+    pub(crate) hold_limit_up: bool,
+    pub(crate) take_profit_close: bool,
+    pub(crate) score_descending: bool,
     pub(crate) buy_factor: f64,
     pub(crate) sell_factor: f64,
     pub(crate) stop_loss: Option<f64>,
@@ -304,13 +333,19 @@ impl Config {
     fn read(config: &Bound<'_, PyAny>, max_positions: usize, max_exposure: f64) -> PyResult<Self> {
         let entry = config.getattr("entry_fill")?.extract::<Option<String>>()?;
         let exit = config.getattr("exit_fill")?.extract::<Option<String>>()?;
+        let take_profit_mode = config
+            .getattr("take_profit_mode")?
+            .extract::<String>()?;
         Ok(Self {
-            open_entry: entry.as_deref() == Some("open_t+1"),
+            entries_at_open: matches!(entry.as_deref(), Some("open_t" | "open_t+1")),
             close_entry: entry.as_deref() == Some("close_t"),
             open_exit: exit.as_deref() == Some("open_t+1"),
             close_exit: exit.as_deref() == Some("close_t"),
             minute_trigger: exit.as_deref() == Some("signal_next_minute"),
             minute_fill: config.getattr("minute_fill")?.is_truthy()?,
+            hold_limit_up: config.getattr("hold_limit_up")?.is_truthy()?,
+            take_profit_close: take_profit_mode == "close",
+            score_descending: config.getattr("score_descending")?.is_truthy()?,
             buy_factor: 1.0 + config.call_method0("buy_cost_pct")?.extract::<f64>()?,
             sell_factor: 1.0 - config.call_method0("sell_cost_pct")?.extract::<f64>()?,
             stop_loss: config.getattr("stop_loss_pct")?.extract()?,
@@ -344,6 +379,7 @@ type TradeValues = (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64);
 type TradeFlags = (&'static str, usize, usize);
 pub(crate) type Trade = (TradeLocation, TradeValues, TradeFlags);
 pub(crate) type CurvePoint = (f64, f64, usize, f64, f64);
+pub(crate) type DailyPoint = (usize, f64, usize);
 type ExecutionCounts = BTreeMap<&'static str, usize>;
 
 #[derive(Default)]
@@ -351,6 +387,7 @@ type ExecutionCounts = BTreeMap<&'static str, usize>;
 pub(crate) struct Output {
     pub(crate) trades: Vec<Trade>,
     pub(crate) curve: Vec<CurvePoint>,
+    pub(crate) daily_portfolio: Vec<DailyPoint>,
     pub(crate) counts: ExecutionCounts,
     pub(crate) pending: usize,
     pub(crate) settled: usize,
@@ -447,6 +484,14 @@ struct Exit {
     signal_day: usize,
     signal_code: i16,
     override_price: Option<f64>,
+    intraday_override: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RiskPhase {
+    All,
+    Open,
+    Intraday,
 }
 
 struct Position {
@@ -492,6 +537,7 @@ impl Position {
         if self.pending.is_none() {
             self.pending = Some(Exit {
                 override_price: None,
+                intraday_override: true,
                 ..exit
             });
             count(counts, "pending_exit");
@@ -558,58 +604,95 @@ fn risk_exit(
     position: &Position,
     day: usize,
     cell: usize,
+    phase: RiskPhase,
 ) -> Option<Exit> {
-    if market.panel.is_some() && position.entry_price <= 0.0 {
+    if !valid_price(position.entry_price) {
         return None;
     }
     let mut stop = None;
+    let mut stop_loss_line = None;
     let mut register = |line, reason| {
         if valid_price(line) && stop.is_none_or(|(old, _)| line > old) {
             stop = Some((line, reason));
         }
     };
     if let Some(loss) = config.stop_loss {
-        register(position.entry_price * (1.0 - loss.abs()), "stop_loss");
+        let sl = position.entry_price * (1.0 - loss.abs());
+        if valid_price(sl) {
+            stop_loss_line = Some(sl);
+            register(sl, "stop_loss");
+        }
     }
-    if let Some(drawdown) = config.trailing_stop {
+    if let Some(drawdown) = config.trailing_stop
+        && valid_price(position.high)
+    {
         register(position.high * (1.0 - drawdown.abs()), "trailing_stop");
     }
     if let (Some(activate), Some(drawdown)) = (config.trailing_activate, config.trailing_drawdown)
+        && valid_price(position.high)
         && position.high > position.entry_price
         && position.high / position.entry_price - 1.0 >= activate.abs()
     {
-        register(
-            position.high * (1.0 - drawdown.abs()),
-            "trailing_take_profit",
-        );
+        let ttp_line = (position.high * (1.0 - drawdown.abs())).max(position.entry_price);
+        register(ttp_line, "trailing_take_profit");
     }
+    let tp_line = config
+        .take_profit
+        .map(|profit| position.entry_price * (1.0 + profit.abs()))
+        .filter(|&cand| valid_price(cand));
     let open = market.open.at(cell);
     let low = market.low.at(cell);
     let high = market.high.at(cell);
-    let decision = |reason, price| Exit {
+    let close = market.close.at(cell);
+    let one_price_limit_up = market.one_price_limit_up(cell);
+    let limit_up_locked = market.limit_up[cell] != 0;
+    let decision = |reason, price, intraday_override| Exit {
         reason,
         signal_day: day,
         signal_code: -1,
         override_price: Some(price),
+        intraday_override,
     };
-    if let Some((price, reason)) = stop {
-        if valid_price(open) && open <= price {
-            return Some(decision(reason, open));
+
+    if matches!(phase, RiskPhase::All | RiskPhase::Open) && valid_price(open) {
+        if let Some((price, mut reason)) = stop
+            && open <= price
+        {
+            if stop_loss_line.is_some_and(|sl| open <= sl) {
+                reason = "stop_loss";
+            }
+            return Some(decision(reason, open, true));
         }
-        if valid_price(low) && low <= price {
-            return Some(decision(reason, price));
+        if let Some(limit) = tp_line
+            && !config.take_profit_close
+            && open >= limit
+            && !(config.hold_limit_up && one_price_limit_up)
+        {
+            return Some(decision("take_profit", open, true));
         }
     }
-    if let Some(profit) = config.take_profit {
-        let limit = position.entry_price * (1.0 + profit.abs());
-        if market.panel.is_some() && !valid_price(limit) {
-            return None;
+
+    if matches!(phase, RiskPhase::All | RiskPhase::Intraday) {
+        if let Some((price, reason)) = stop
+            && valid_price(low)
+            && low <= price
+        {
+            return Some(decision(reason, price, true));
         }
-        if valid_price(open) && open >= limit {
-            return Some(decision("take_profit", open));
-        }
-        if valid_price(high) && high >= limit {
-            return Some(decision("take_profit", limit));
+        if let Some(limit) = tp_line {
+            if !config.take_profit_close {
+                if valid_price(high)
+                    && high >= limit
+                    && !(config.hold_limit_up && one_price_limit_up)
+                {
+                    return Some(decision("take_profit", limit, true));
+                }
+            } else if valid_price(close)
+                && close >= limit
+                && !(config.hold_limit_up && limit_up_locked)
+            {
+                return Some(decision("take_profit", close, false));
+            }
         }
     }
     None
@@ -626,6 +709,7 @@ fn scheduled_exit(
     if let Some(pending) = position.pending {
         return Ok(Some(pending));
     }
+    let limit_up_hold = config.hold_limit_up && config.close_exit && market.limit_up[cell] != 0;
     let (reason, source, code) = if market.exit[cell] != 0 {
         (
             "signal",
@@ -635,6 +719,7 @@ fn scheduled_exit(
     } else if config
         .max_hold
         .is_some_and(|limit| position.duration as f64 >= limit)
+        && !limit_up_hold
     {
         ("max_hold", day, -1)
     } else if last {
@@ -647,6 +732,7 @@ fn scheduled_exit(
         signal_day: source,
         signal_code: code,
         override_price: None,
+        intraday_override: true,
     }))
 }
 
@@ -673,7 +759,7 @@ fn close_price(
     run: &Execution<'_, '_>,
     position: &mut Position,
     Bar { day, cell }: Bar,
-    mut exit: Exit,
+    exit: &mut Exit,
     how: Closing,
     counts: &mut ExecutionCounts,
 ) -> Result<Option<f64>> {
@@ -693,14 +779,17 @@ fn close_price(
         } else {
             exit.override_price = hooks.minute(day, position.asset, cell, "trigger")?;
             if exit.override_price.is_none() {
-                position.postpone(exit, true, counts);
+                position.postpone(*exit, true, counts);
                 count(counts, "sell_minute_trigger_fallback");
                 return Ok(None);
             }
         }
     }
-    if !force && let Some(blocked) = market.sell_block(cell, config, exit.override_price) {
-        position.postpone(exit, minute, counts);
+    if !force
+        && let Some(blocked) =
+            market.sell_block(cell, config, exit.override_price, exit.intraday_override)
+    {
+        position.postpone(*exit, minute, counts);
         count(counts, blocked);
         return Ok(None);
     }
@@ -781,17 +870,108 @@ fn trade_record(
     ))
 }
 
+struct DailyActiveLedger {
+    ret_sum: Vec<f64>,
+    n_full: Vec<usize>,
+    n_pre_entry: Vec<usize>,
+    n_pre_exit: Vec<usize>,
+    min_idx: Option<usize>,
+    max_idx: Option<usize>,
+}
+
+impl DailyActiveLedger {
+    fn new(days: usize) -> Self {
+        Self {
+            ret_sum: vec![0.0; days],
+            n_full: vec![0; days],
+            n_pre_entry: vec![0; days],
+            n_pre_exit: vec![0; days],
+            min_idx: None,
+            max_idx: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_trade(
+        &mut self,
+        market: &Market<'_>,
+        asset: usize,
+        entry_idx: usize,
+        exit_idx: usize,
+        entry_price: f64,
+        exit_price: f64,
+        buy_factor: f64,
+        sell_factor: f64,
+        entered_pre_close: bool,
+        exited_pre_close: bool,
+    ) {
+        let cost_basis = entry_price * buy_factor;
+        let exit_proceeds = exit_price * sell_factor;
+        if cost_basis <= 0.0 || exit_idx >= self.ret_sum.len() || entry_idx >= self.ret_sum.len() {
+            return;
+        }
+        self.min_idx = Some(self.min_idx.map_or(entry_idx, |m| m.min(entry_idx)));
+        self.max_idx = Some(self.max_idx.map_or(exit_idx, |m| m.max(exit_idx)));
+
+        let close_at = |day: usize| {
+            let close = market.close.at(market.cell(day, asset));
+            valid_price(close).then_some(close)
+        };
+
+        let mut prev_mark = if entered_pre_close {
+            let mark0 = close_at(entry_idx).unwrap_or(entry_price);
+            self.ret_sum[entry_idx] += mark0 / cost_basis - 1.0;
+            self.n_pre_entry[entry_idx] += 1;
+            mark0
+        } else {
+            cost_basis
+        };
+
+        for idx in (entry_idx + 1)..exit_idx {
+            let mark = close_at(idx).unwrap_or(prev_mark);
+            self.ret_sum[idx] += mark / prev_mark - 1.0;
+            self.n_full[idx] += 1;
+            prev_mark = mark;
+        }
+
+        self.ret_sum[exit_idx] += exit_proceeds / prev_mark - 1.0;
+        if exited_pre_close {
+            self.n_pre_exit[exit_idx] += 1;
+        } else {
+            self.n_full[exit_idx] += 1;
+        }
+    }
+
+    fn daily_series(&self) -> Vec<DailyPoint> {
+        let Some((min_idx, max_idx)) = self.min_idx.zip(self.max_idx) else {
+            return Vec::new();
+        };
+        (min_idx..=max_idx)
+            .map(|idx| {
+                let slots = self.n_full[idx] + self.n_pre_entry[idx].max(self.n_pre_exit[idx]);
+                let ret = if slots > 0 {
+                    (self.ret_sum[idx] / slots as f64).max(-0.9999)
+                } else {
+                    0.0
+                };
+                (idx, ret, slots)
+            })
+            .collect()
+    }
+}
+
 fn independent_close(
     run: &Execution<'_, '_>,
     position: &mut Position,
     bar: Bar,
-    exit: Exit,
+    mut exit: Exit,
     how: Closing,
+    ledger: &mut DailyActiveLedger,
     output: &mut Output,
 ) -> Result<bool> {
     let Execution { market, config, .. } = *run;
     let Bar { day, cell } = bar;
-    let Some(price) = close_price(run, position, bar, exit, how, &mut output.counts)? else {
+    let Some(price) = close_price(run, position, bar, &mut exit, how, &mut output.counts)? else {
         return Ok(false);
     };
     let scale = market.scale(position.entry_cell);
@@ -806,6 +986,20 @@ fn independent_close(
         price,
         (proceeds, profit, profit),
     )?);
+    let entered_pre_close = !config.close_entry || market.intraday_entry(position.entry_cell);
+    let exited_pre_close = (exit.override_price.is_some() || config.open_exit) && exit.intraday_override;
+    ledger.record_trade(
+        market,
+        position.asset,
+        position.day,
+        day,
+        position.entry_price,
+        price,
+        config.buy_factor,
+        config.sell_factor,
+        entered_pre_close,
+        exited_pre_close,
+    );
     Ok(true)
 }
 
@@ -816,6 +1010,7 @@ fn independent(run: &Execution<'_, '_>, raw_candidates: usize) -> Result<Output>
         hooks,
     } = *run;
     let mut output = Output::default();
+    let mut ledger = DailyActiveLedger::new(market.days);
     for key in [
         "buy_invalid_price",
         "buy_suspended",
@@ -908,7 +1103,14 @@ fn independent(run: &Execution<'_, '_>, raw_candidates: usize) -> Result<Output>
         pos.fill_price = price / scale;
         pos.entry_value = rounded(100.0 * pos.fill_price * config.buy_factor, 2);
         pos.lots = 1.0;
-        if !config.close_entry || market.intraday_entry(cell, hooks) {
+        if let Some(post_high) = market
+            .entry_post_high
+            .as_ref()
+            .map(|values| values.at(cell))
+            .filter(|&value| valid_price(value))
+        {
+            pos.high = higher(pos.high, post_high);
+        } else if !config.close_entry || market.intraday_entry(cell) {
             let high = market.high.at(cell);
             if market.panel.is_none() || valid_price(high) {
                 pos.high = higher(pos.high, high);
@@ -919,7 +1121,7 @@ fn independent(run: &Execution<'_, '_>, raw_candidates: usize) -> Result<Output>
             let (next_day, _) = market.axes(next);
             pos.duration += 1;
             if pos.pending.is_none()
-                && let Some(exit) = risk_exit(market, config, &pos, next_day, next)
+                && let Some(exit) = risk_exit(market, config, &pos, next_day, next, RiskPhase::All)
                 && independent_close(
                     run,
                     &mut pos,
@@ -929,6 +1131,7 @@ fn independent(run: &Execution<'_, '_>, raw_candidates: usize) -> Result<Output>
                     },
                     exit,
                     Closing::Independent,
+                    &mut ledger,
                     &mut output,
                 )?
             {
@@ -945,6 +1148,7 @@ fn independent(run: &Execution<'_, '_>, raw_candidates: usize) -> Result<Output>
                     },
                     exit,
                     Closing::Independent,
+                    &mut ledger,
                     &mut output,
                 )?
             {
@@ -957,12 +1161,17 @@ fn independent(run: &Execution<'_, '_>, raw_candidates: usize) -> Result<Output>
             }
         }
         if !closed {
+            if market.opening_exit_blocked.is_some() {
+                count(&mut output.counts, "open_position_at_end");
+                continue;
+            }
             let (last_day, _) = market.axes(last);
             let exit = Exit {
                 reason: pos.pending.map_or("end", |p| p.reason),
                 signal_day: last_day,
                 signal_code: -1,
                 override_price: None,
+                intraday_override: true,
             };
             independent_close(
                 run,
@@ -973,10 +1182,12 @@ fn independent(run: &Execution<'_, '_>, raw_candidates: usize) -> Result<Output>
                 },
                 exit,
                 Closing::Terminal,
+                &mut ledger,
                 &mut output,
             )?;
         }
     }
+    output.daily_portfolio = ledger.daily_series();
     Ok(output)
 }
 
@@ -1072,13 +1283,13 @@ impl Portfolio {
         run: &Execution<'_, '_>,
         index: usize,
         bar: Bar,
-        exit: Exit,
+        mut exit: Exit,
     ) -> Result<bool> {
         if let Some(price) = close_price(
             run,
             &mut self.positions[index],
             bar,
-            exit,
+            &mut exit,
             Closing::Portfolio,
             &mut self.output.counts,
         )? {
@@ -1139,11 +1350,12 @@ impl Portfolio {
             selected.truncate(slots);
         } else {
             let rank = |left: &Candidate, right: &Candidate| {
-                right
-                    .2
-                    .partial_cmp(&left.2)
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| left.1.cmp(&right.1))
+                let cmp = if config.score_descending {
+                    right.2.partial_cmp(&left.2)
+                } else {
+                    left.2.partial_cmp(&right.2)
+                };
+                cmp.unwrap_or(Ordering::Equal).then_with(|| left.1.cmp(&right.1))
             };
             if selected.len() > slots {
                 selected.select_nth_unstable_by(slots, rank);
@@ -1278,16 +1490,28 @@ impl Portfolio {
         Ok(())
     }
 
-    fn mark(&mut self, market: &Market<'_>, config: &Config, hooks: &Hooks<'_>, day: usize) {
+    fn mark(&mut self, market: &Market<'_>, config: &Config, day: usize) {
         for pos in &mut self.positions {
             let cell = market.cell(day, pos.asset);
-            let high = market.high.at(cell);
-            if valid_price(high)
-                && !(config.close_entry
-                    && !market.intraday_entry(cell, hooks)
-                    && market.labels[pos.day] == market.labels[day])
-            {
-                pos.high = higher(pos.high, high);
+            if market.labels[pos.day] == market.labels[day] {
+                if let Some(post_high) = market
+                    .entry_post_high
+                    .as_ref()
+                    .map(|values| values.at(cell))
+                    .filter(|&value| valid_price(value))
+                {
+                    pos.high = higher(pos.high, post_high);
+                } else if !(config.close_entry && !market.intraday_entry(cell)) {
+                    let high = market.high.at(cell);
+                    if valid_price(high) {
+                        pos.high = higher(pos.high, high);
+                    }
+                }
+            } else {
+                let high = market.high.at(cell);
+                if valid_price(high) {
+                    pos.high = higher(pos.high, high);
+                }
             }
         }
         if market.panel.is_some() {
@@ -1336,6 +1560,9 @@ impl Portfolio {
             .iter()
             .filter(|pos| pos.pending.is_some())
             .count();
+        if market.opening_exit_blocked.is_some() {
+            return Ok(());
+        }
         let mut index = 0;
         while index < self.positions.len() {
             let position = &self.positions[index];
@@ -1360,6 +1587,7 @@ impl Portfolio {
                     signal_day: day,
                     signal_code: -1,
                     override_price: None,
+                    intraday_override: true,
                 };
                 let price =
                     hooks.refill(day, asset, cell, "sell", market.exit_price(cell, config))?;
@@ -1428,6 +1656,64 @@ pub(crate) fn numpy_sum(values: &[f64]) -> f64 {
     numpy_sum(&values[..mid]) + numpy_sum(&values[mid..])
 }
 
+fn process_risk_exits(
+    account: &mut Portfolio,
+    run: &Execution<'_, '_>,
+    day: usize,
+    phase: RiskPhase,
+) -> Result<()> {
+    let Execution { market, config, .. } = *run;
+    let mut index = 0;
+    while index < account.positions.len() {
+        let pos = &account.positions[index];
+        let cell = market.cell(day, pos.asset);
+        let quoted = market
+            .panel
+            .as_ref()
+            .map_or(market.tradable[cell] != 0, |panel| cell < panel.axes.len());
+        let eligible = pos.pending.is_none()
+            && market.labels[pos.day] != market.labels[day]
+            && quoted
+            && valid_price(pos.entry_price);
+        if eligible
+            && let Some(exit) = risk_exit(market, config, pos, day, cell, phase)
+            && account.try_sell(run, index, Bar { day, cell }, exit)?
+        {
+            continue;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+fn process_scheduled_exits(
+    account: &mut Portfolio,
+    run: &Execution<'_, '_>,
+    day: usize,
+    only_pending_next_open: bool,
+) -> Result<()> {
+    let Execution { market, config, .. } = *run;
+    let mut index = 0;
+    while index < account.positions.len() {
+        let position = &account.positions[index];
+        if market.labels[position.day] == market.labels[day]
+            || (only_pending_next_open && !position.next_open)
+        {
+            index += 1;
+            continue;
+        }
+        let cell = market.cell(day, position.asset);
+        if let Some(exit) =
+            scheduled_exit(market, config, position, day, cell, day + 1 == market.days)?
+            && account.try_sell(run, index, Bar { day, cell }, exit)?
+        {
+            continue;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 fn portfolio(run: &Execution<'_, '_>) -> Result<Output> {
     let Execution {
         market,
@@ -1454,43 +1740,30 @@ fn portfolio(run: &Execution<'_, '_>) -> Result<Output> {
             pos.duration += 1;
         }
 
-        let mut index = 0;
-        while index < account.positions.len() {
-            let pos = &account.positions[index];
-            let cell = market.cell(day, pos.asset);
-            let quoted = market
-                .panel
-                .as_ref()
-                .map_or(market.tradable[cell] != 0, |panel| cell < panel.axes.len());
-            let eligible = pos.pending.is_none()
-                && market.labels[pos.day] != market.labels[day]
-                && quoted
-                && pos.entry_price > 0.0;
-            if eligible
-                && let Some(exit) = risk_exit(market, config, pos, day, cell)
-                && account.try_sell(run, index, Bar { day, cell }, exit)?
-            {
-                continue;
+        if config.entries_at_open {
+            process_risk_exits(&mut account, run, day, RiskPhase::Open)?;
+            if config.open_exit {
+                process_scheduled_exits(&mut account, run, day, false)?;
+            } else if config.minute_trigger {
+                process_scheduled_exits(&mut account, run, day, true)?;
             }
-            index += 1;
-        }
-        index = 0;
-        while index < account.positions.len() {
-            let position = &account.positions[index];
-            let cell = market.cell(day, position.asset);
-            if let Some(exit) =
-                scheduled_exit(market, config, position, day, cell, day + 1 == market.days)?
-                && account.try_sell(run, index, Bar { day, cell }, exit)?
-            {
-                continue;
+            if day + 1 < market.days && config.max_positions > 0 {
+                let selected = account.select(market, config, hooks, day)?;
+                account.buy(market, config, hooks, day, selected)?;
             }
-            index += 1;
+            process_risk_exits(&mut account, run, day, RiskPhase::Intraday)?;
+            if !config.open_exit {
+                process_scheduled_exits(&mut account, run, day, false)?;
+            }
+        } else {
+            process_risk_exits(&mut account, run, day, RiskPhase::All)?;
+            process_scheduled_exits(&mut account, run, day, false)?;
+            if day + 1 < market.days && config.max_positions > 0 {
+                let selected = account.select(market, config, hooks, day)?;
+                account.buy(market, config, hooks, day, selected)?;
+            }
         }
-        if day + 1 < market.days && config.max_positions > 0 {
-            let selected = account.select(market, config, hooks, day)?;
-            account.buy(market, config, hooks, day, selected)?;
-        }
-        account.mark(market, config, hooks, day);
+        account.mark(market, config, day);
     }
     account.settle(run)?;
     Ok(account.output)
@@ -1555,6 +1828,10 @@ pub(crate) fn execute_matrix(
     let entry_prices = (!entry_prices.is_none())
         .then(|| FloatArray::read(&entry_prices))
         .transpose()?;
+    let entry_post_high = market.getattr("entry_post_high")?;
+    let entry_post_high = (!entry_post_high.is_none())
+        .then(|| FloatArray::read(&entry_post_high))
+        .transpose()?;
     let scales = market.getattr("price_scale")?;
     let scales = (!scales.is_none())
         .then(|| FloatArray::read(&scales))
@@ -1563,6 +1840,7 @@ pub(crate) fn execute_matrix(
     let tradable = matrix_array::<u8>(market, "tradable")?;
     let limit_up = matrix_array::<u8>(market, "limit_up_locked")?;
     let limit_down = matrix_array::<u8>(market, "limit_down_locked")?;
+    let opening_exit_blocked_attr = market.getattr("opening_exit_blocked")?;
     let entry_day = matrix_array::<i32>(market, "entry_signal_time")?;
     let exit_day = matrix_array::<i32>(market, "exit_signal_time")?;
     let entry_code = matrix_array::<i16>(market, "entry_signal_code")?;
@@ -1573,6 +1851,18 @@ pub(crate) fn execute_matrix(
         || hooks.progress.is_some()
         || hooks.minute_price.is_some()
         || hooks.policy.is_some();
+    let opening_exit_blocked_u8 = (!opening_exit_blocked_attr.is_none())
+        .then(|| opening_exit_blocked_attr.extract::<PyReadonlyArray2<'_, u8>>().ok())
+        .flatten();
+    let opening_exit_blocked = if let Some(ref array) = opening_exit_blocked_u8 {
+        Some(buffer(array, shape, copy)?)
+    } else if !opening_exit_blocked_attr.is_none() {
+        let array = opening_exit_blocked_attr.extract::<PyReadonlyArray2<'_, bool>>()?;
+        let values = row_major(&array, shape)?;
+        Some(Cow::Owned(values.iter().map(|&flag| u8::from(flag)).collect()))
+    } else {
+        None
+    };
     let exit_signal_nonempty = market
         .getattr("exit_signal_ids")?
         .extract::<Vec<String>>()?
@@ -1593,12 +1883,17 @@ pub(crate) fn execute_matrix(
             .as_ref()
             .map(|p| p.view(shape, copy))
             .transpose()?,
+        entry_post_high: entry_post_high
+            .as_ref()
+            .map(|p| p.view(shape, copy))
+            .transpose()?,
         scales: scales.as_ref().map(|p| p.view(shape, copy)).transpose()?,
         entry: buffer(&entry, shape, copy)?,
         exit: buffer(&exit, shape, copy)?,
         tradable: buffer(&tradable, shape, copy)?,
         limit_up: buffer(&limit_up, shape, copy)?,
         limit_down: buffer(&limit_down, shape, copy)?,
+        opening_exit_blocked,
         entry_day: buffer(&entry_day, shape, copy)?,
         exit_day: buffer(&exit_day, shape, copy)?,
         entry_code: buffer(&entry_code, shape, copy)?,
@@ -1656,6 +1951,7 @@ impl<'a> DenseMarket<'a> {
             low: Floats::Single(Cow::Borrowed(low)),
             close: Floats::Single(Cow::Borrowed(close)),
             entry_prices: None,
+            entry_post_high: None,
             scales: self
                 .price_scale
                 .map(|values| Floats::Single(Cow::Borrowed(values))),
@@ -1665,6 +1961,7 @@ impl<'a> DenseMarket<'a> {
             tradable: Cow::Borrowed(self.tradable),
             limit_up: Cow::Borrowed(self.limit_up),
             limit_down: Cow::Borrowed(self.limit_down),
+            opening_exit_blocked: None,
             entry_day: Cow::Borrowed(self.entry_day),
             exit_day: Cow::Borrowed(self.exit_day),
             entry_code: Cow::Owned(missing_codes.clone()),

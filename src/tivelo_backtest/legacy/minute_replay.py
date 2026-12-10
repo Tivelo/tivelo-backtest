@@ -27,6 +27,29 @@ class MinuteReplayHit:
     entry_price: float
     trigger_time: str
     score: float = 0.0
+    post_entry_high: float | None = None
+
+
+def _post_entry_high(history: pl.DataFrame, symbol: str, trigger_dt) -> float | None:
+    """触发分钟收盘之后当日剩余分钟线的最高价 (避免把买入前冲高记入峰值)。"""
+    if (
+        trigger_dt is None
+        or history.is_empty()
+        or "datetime" not in history.columns
+        or "high" not in history.columns
+    ):
+        return None
+    try:
+        after = history.filter((pl.col("symbol") == symbol) & (pl.col("datetime") > trigger_dt))
+    except (TypeError, pl.exceptions.PolarsError):
+        return None
+    if after.is_empty():
+        return None
+    value = after.get_column("high").max()
+    if value is None:
+        return None
+    high_val = float(value)
+    return high_val if np.isfinite(high_val) and high_val > 0 else None
 
 
 @dataclass
@@ -153,6 +176,12 @@ def replay_minute_signals(
         rows, scores = evaluated
         result.replayed_days += 1
         result.strategy_matches += len(rows)
+        hit_symbols = [str(r["symbol"]) for r in rows if r.get("symbol")]
+        hit_history = (
+            history.filter(pl.col("symbol").is_in(hit_symbols))
+            if hit_symbols
+            else pl.DataFrame()
+        )
         for row in rows:
             symbol, close = row.get("symbol"), row.get("close")
             if not symbol or close is None or float(close) <= 0:
@@ -172,12 +201,20 @@ def replay_minute_signals(
                 if limit is not None and raw >= _scalar_limit_up_price(reference, limit) - 1e-9:
                     result.buy_limit_up += 1
                     continue
+            entry_price = raw * factor if minute_prices_are_raw else minute_close
+            post_raw = _post_entry_high(hit_history, symbol, row.get("last_datetime"))
+            post_entry_high = (
+                max(entry_price, post_raw * factor if minute_prices_are_raw else post_raw)
+                if post_raw is not None
+                else entry_price
+            )
             result.hits.append(MinuteReplayHit(
                 trade_date=day,
                 symbol=symbol,
-                entry_price=raw * factor if minute_prices_are_raw else minute_close,
+                entry_price=entry_price,
                 trigger_time=_trigger_hhmm(row.get("last_datetime"), market_timezone),
                 score=float(scores.get(symbol, 0.0) or 0.0),
+                post_entry_high=post_entry_high,
             ))
     result.elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
     return result
@@ -194,6 +231,8 @@ def prepare_minute_match(
     entry = np.zeros(shape, dtype=np.uint8)
     score = np.zeros(shape, dtype=np.float32)
     prices = np.full(shape, np.nan, dtype=np.float32)
+    post_highs = np.full(shape, np.nan, dtype=np.float32)
+    has_post_high = False
     trigger_times = {}
     dropped = 0
     for hit in hits:
@@ -204,14 +243,22 @@ def prepare_minute_match(
         entry[time_id, asset_id] = 1
         score[time_id, asset_id] = hit.score
         prices[time_id, asset_id] = hit.entry_price
+        if hit.post_entry_high is not None:
+            post_highs[time_id, asset_id] = hit.post_entry_high
+            has_post_high = True
         trigger_times[hit.symbol, hit.trade_date] = hit.trigger_time
     candidate_count = int(entry.sum())
     exit_mask = np.zeros(shape, dtype=np.uint8)
     codes = np.zeros(shape, dtype=np.int16)
-    for array in (entry, score, prices, exit_mask, codes):
+    for array in (entry, score, prices, post_highs, exit_mask, codes):
         array.setflags(write=False)
     signals = SignalMatrix(entry, exit_mask, score, codes, codes, (), ())
     matched = build_market_matrix_from_signals(
-        market, signals, entry_delay_bars=0, exit_delay_bars=int(next_open_exit), entry_price_override=prices,
+        market,
+        signals,
+        entry_delay_bars=0,
+        exit_delay_bars=int(next_open_exit),
+        entry_price_override=prices,
+        entry_post_high=post_highs if has_post_high else None,
     )
     return MinuteMatchInput(matched, candidate_count, trigger_times, dropped)

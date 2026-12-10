@@ -136,6 +136,8 @@ enum Fill {
     #[default]
     #[serde(rename = "close_t")]
     Close,
+    #[serde(rename = "open_t")]
+    Open,
     #[serde(rename = "open_t+1")]
     NextOpen,
 }
@@ -144,6 +146,18 @@ impl Fill {
     fn next_open(self) -> bool {
         matches!(self, Self::NextOpen)
     }
+
+    fn at_open(self) -> bool {
+        matches!(self, Self::Open | Self::NextOpen)
+    }
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TakeProfitMode {
+    #[default]
+    Intraday,
+    Close,
 }
 
 #[derive(Default, Deserialize)]
@@ -176,6 +190,9 @@ struct Matcher {
     score_max: Option<f64>,
     initial_capital: f64,
     position_sizing: Sizing,
+    score_descending: bool,
+    hold_limit_up: bool,
+    take_profit_mode: TakeProfitMode,
 }
 
 impl Default for Matcher {
@@ -200,6 +217,9 @@ impl Default for Matcher {
             score_max: None,
             initial_capital: 1_000_000.0,
             position_sizing: Sizing::Equal,
+            score_descending: true,
+            hold_limit_up: false,
+            take_profit_mode: TakeProfitMode::Intraday,
         }
     }
 }
@@ -217,15 +237,19 @@ impl Matcher {
         {
             return Err("invalid initial capital or trade costs".into());
         }
-        let open_entry = self.entry_fill.unwrap_or(self.matching).next_open();
-        let open_exit = self.exit_fill.unwrap_or(self.matching).next_open();
+        let entry_fill = self.entry_fill.unwrap_or(self.matching);
+        let exit_fill = self.exit_fill.unwrap_or(self.matching);
+        let open_exit = exit_fill.next_open();
         Ok(Config {
-            open_entry,
-            close_entry: !open_entry,
+            entries_at_open: entry_fill.at_open(),
+            close_entry: matches!(entry_fill, Fill::Close),
             open_exit,
             close_exit: !open_exit,
             minute_trigger: false,
             minute_fill: false,
+            hold_limit_up: self.hold_limit_up,
+            take_profit_close: matches!(self.take_profit_mode, TakeProfitMode::Close),
+            score_descending: self.score_descending,
             buy_factor: 1.0 + (commission + slippage),
             sell_factor: 1.0 - (commission + stamp + slippage),
             stop_loss: self.stop_loss_pct,
@@ -369,7 +393,7 @@ pub fn run(request_path: &Path, output: impl Write) -> Result<()> {
         &present,
         days,
         assets,
-        usize::from(config.open_entry),
+        usize::from(request.matcher.entry_fill.unwrap_or(request.matcher.matching).next_open()),
     )?;
     let exit = shift_signals(
         &signals.exit,

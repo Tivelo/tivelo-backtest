@@ -82,7 +82,7 @@ pub(crate) fn execute_simple_panel(
     signal: (PyReadonlyArray1<'_, u8>, PyReadonlyArray1<'_, u8>),
     asset_ids: PyReadonlyArray1<'_, usize>,
     asset_count: usize,
-    fills: (bool, bool),
+    fills: (bool, bool, bool),
     config: (Option<f64>, Option<f64>, f64),
 ) -> PyResult<Vec<PanelTrade>> {
     let (open, close) = (quotes.0.as_array(), quotes.1.as_array());
@@ -97,7 +97,7 @@ pub(crate) fn execute_simple_panel(
             "panel columns do not share a row count",
         ));
     }
-    let (entry_open, exit_open) = fills;
+    let (entry_shift, exit_open, entry_open) = fills;
     let (stop, max_hold, fees) = config;
     let mut grouped = vec![Vec::new(); asset_count];
     for (row, &asset) in assets.iter().enumerate() {
@@ -148,7 +148,7 @@ pub(crate) fn execute_simple_panel(
                     reason,
                 ));
                 position = None;
-            } else if if entry_open {
+            } else if if entry_shift {
                 adjacent && entry[row - 1] != 0
             } else {
                 entry[row] != 0

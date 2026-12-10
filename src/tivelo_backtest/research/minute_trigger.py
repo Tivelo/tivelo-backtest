@@ -46,3 +46,12 @@ def build_minute_exit_reference(
 
     result.setflags(write=False)
     return result
+
+
+def build_minute_entry_reference(close: np.ndarray, window: int = 5) -> np.ndarray:
+    """分钟穿越成交的参考线: 前 window-1 根收盘均值 (当日开盘即已知)。"""
+    from .matrix_features import rolling_mean
+
+    ma = rolling_mean(close, window)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return (float(window) * ma - close) / float(window - 1)
