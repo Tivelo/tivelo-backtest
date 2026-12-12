@@ -1,6 +1,6 @@
 # Tivelo Backtest
 
-独立回测包（`0.1.0a2`）。共享矩阵、兼容撮合与统计实现从 TSP 提取，不导入 `app.*`、数据引擎、供应商 SDK 或市场包。历史数据与信号由调用方显式提供；分钟取数通过回调注入。实现与验收状态见项目 `docs/engine-platform/implementation-status.md`。
+独立回测包（`0.1.0a4`）。共享矩阵、兼容撮合与统计实现从 TSP 提取，不导入 `app.*`、数据引擎、供应商 SDK 或市场包。历史数据与信号由调用方显式提供；分钟取数通过回调注入。实现与验收状态见项目 `docs/engine-platform/implementation-status.md`。
 
 `legacy` 保留 `legacy.tsp.v1` 的成交、浮点数值、仓位回退及连续曲线记账口径。缺分钟数据时的旧降级、取消后的部分结果和期末处理仍属兼容行为，不能作为严格新任务的成功输出。新的精确账户内核位于 `account`，严格日线参考入口位于 `daily`；CLI、参数网格和滚动验证均调用同一入口。完整宿主接入与规模验收仍待完成。
 
@@ -368,6 +368,14 @@ with loader.load_trusted_legacy_minute(loader.inspect("./strategy")) as strategy
 ```
 
 `minute_days` 来自实际分钟分区，`load_day` 按日期提供原价分钟 K。选择与原策略一致的起始或结束时间标签，快照读器将标签还原为北京时间墙钟，股数换算为手。需要上下文时，`daily_panel` 的日线必须包含回测前的窗口、撮合期间的行情及策略引用的历史字段。策略获取的日线始终截至前一个实际行情日。若已准备固定前复权或后复权日线，保留 `raw_close` 供复权折算。自定义盘中信号可随 `load_day` 提供。`limit_for(symbol, day, name)` 由调用方绑定市场规则并返回涨停比例。买入使用触发分钟收盘，离场沿用兼容日线撮合。成交明细在 `result.simulation.trades`，触发分钟在 `result.trigger_times`，缺分钟数据的日线日期记录在 `result.replay.skipped_days`。
+
+### 分钟策略使用授权价格视图
+
+在 `run_legacy_minute` 上同时传入已授权的 `price_view` 和 `data_root`。日线面板需提供原始开、高、低、收四列（`raw_open`、`raw_high`、`raw_low`、`raw_close`），`load_day` 逐日提供原价分钟行情。扩展按生效日提供连续价格和累计换算比例。回放只将上一个交易日及更早的日 K 换算到当天口径，保留原始分钟量价。撮合按交易原价计算手数和费用，跨除权收益使用连续价格衔接。
+
+已有策略运行器的宿主可以使用 `tivelo_backtest.legacy.minute_strategy.run_minute_backtest`，传入价格视图生成的连续日线面板、同一个授权对象和 `evaluate_day(day, history, current, daily_history)`。回调返回命中行与分数字典，或返回 `None` 标记跳过。使用固定口径的已复权分钟行情时将 `minute_prices_are_raw` 设为 `False`，动态复权拒绝此组合。
+
+默认按触发分钟收盘成交。若策略提供 `resolve_entry(row, history)`，引擎在信号确定后独立验证成交，回调返回实际成交时间和成交价，返回 `None` 时撤销本笔。可通过 `legacy.minute_limit.next_minute_limit` 绑定最小价位、距涨停的最小空间和成交量上限。开盘离场的限价策略可指定 `exit_on_entry_seal=True`，成交后封板的持仓在次日开盘尝试卖出，其余按持仓规则处理。
 
 ### 从快照读取兼容回测的分钟成交数据
 

@@ -1,6 +1,6 @@
 [project]
 name = "tivelo-backtest"
-version = "0.1.0a3"
+version = "0.1.0a4"
 description = "Independent backtest simulation and shared matrix research kernels"
 readme = "README.md"
 requires-python = ">=3.11"

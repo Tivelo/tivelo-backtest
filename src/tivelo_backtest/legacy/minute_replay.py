@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta, timezone
 
 import numpy as np
@@ -16,6 +16,7 @@ from ..research.matrix import (
     build_market_data_matrix,
     build_market_matrix_from_signals,
 )
+from .minute_prices import decision_window, exact_execution_prices
 
 CN_TIMEZONE = timezone(timedelta(hours=8))
 
@@ -124,11 +125,18 @@ def replay_minute_signals(
     minute_prices_are_raw: bool = True,
     factors_for=entry_price_factors,
     project_day=None,
+    price_view=None,
+    resolve_entry=None,
+    format_time=None,
     market_timezone=CN_TIMEZONE,
     progress_cb=None,
     cancel_event=None,
 ) -> MinuteReplayResult:
     """Read observed dates only. Each daily window ends before the minute signal date."""
+    if price_view is not None:
+        price_view.check()
+        if project_day is not None or not minute_prices_are_raw or LEGACY_PRICE_SCALE not in panel.columns:
+            raise ValueError("动态复权需要原始分钟行情和已准备的日线因子")
     started = time.perf_counter()
     result = MinuteReplayResult()
     if panel.is_empty():
@@ -138,13 +146,14 @@ def replay_minute_signals(
     observed = tuple(minute_days)
     minute_dates = set(observed)
     result.skipped_days = [day for day in dates if start <= day <= end and day not in minute_dates]
+    basis = panel.select("date", "symbol", LEGACY_PRICE_SCALE) if price_view is not None else panel
     for step, day in enumerate(observed, start=1):
         if cancel_event is not None and cancel_event.is_set():
             break
         if progress_cb is not None:
             progress_cb({"day": step, "total": len(observed), "date": str(day)})
         index = positions.get(day)
-        if index is None:
+        if index is None and price_view is None:
             result.skipped_days.append(day)
             continue
         projected = panel if project_day is None else project_day(day)
@@ -155,14 +164,29 @@ def replay_minute_signals(
 
         daily_history = current = None
         quotes = {}
-        factors = factors_for(panel.filter(pl.col("date") == day))
+        day_rows = basis.filter(pl.col("date") == day)
+        if price_view is not None:
+            price_view.check()
+            # Only the authorized scale for T can cross the decision boundary.
+            anchors = day_rows.select("symbol", LEGACY_PRICE_SCALE)
+            missing = history.select("symbol").unique().join(anchors, on="symbol", how="anti")
+            if missing.height:
+                raise ValueError(f"{day} 缺少 {missing['symbol'][0]} 的动态复权日线基准")
+            factors = {}  # Both the projected prior close and minute quote are in today's units.
+        else:
+            factors = factors_for(day_rows)
         if index:
             last_prior = dates[index - 1]
-            current = projected.filter(pl.col("date") == last_prior)
             if daily_bars:
                 first_prior = dates[max(0, index - 1 - daily_bars)]
                 window = projected.filter(pl.col("date").is_between(first_prior, last_prior))
-                daily_history = None if window.is_empty() else window
+            else:
+                window = projected.filter(pl.col("date") == last_prior)
+            if price_view is not None:
+                window = decision_window(window, anchors)
+            current = window.filter(pl.col("date") == last_prior) if daily_bars else window
+            if daily_bars and not window.is_empty():
+                daily_history = window
             prior_rows = panel.filter(pl.col("date") == last_prior) if project_day is not None else current
             if not prior_rows.is_empty():
                 quotes = _prior_quotes(prior_rows)
@@ -190,6 +214,14 @@ def replay_minute_signals(
             prev, name, prev_adjustment = quotes.get(symbol, (0.0, "", 0.0))
             factor = factors.get(symbol, 1.0)
             minute_close = float(close)
+            trigger = row.get("last_datetime")
+            if resolve_entry is not None:
+                fill = resolve_entry(row, hit_history)
+                if fill is None:
+                    continue
+                trigger, minute_close = fill
+                if not np.isfinite(minute_close) or minute_close <= 0:
+                    raise ValueError("Invalid minute execution price")
             raw = minute_close if minute_prices_are_raw else minute_close / factor
             if prev > 0:
                 reference = (
@@ -202,7 +234,7 @@ def replay_minute_signals(
                     result.buy_limit_up += 1
                     continue
             entry_price = raw * factor if minute_prices_are_raw else minute_close
-            post_raw = _post_entry_high(hit_history, symbol, row.get("last_datetime"))
+            post_raw = _post_entry_high(hit_history, symbol, trigger)
             post_entry_high = (
                 max(entry_price, post_raw * factor if minute_prices_are_raw else post_raw)
                 if post_raw is not None
@@ -212,7 +244,7 @@ def replay_minute_signals(
                 trade_date=day,
                 symbol=symbol,
                 entry_price=entry_price,
-                trigger_time=_trigger_hhmm(row.get("last_datetime"), market_timezone),
+                trigger_time=format_time(trigger) if format_time else _trigger_hhmm(trigger, market_timezone),
                 score=float(scores.get(symbol, 0.0) or 0.0),
                 post_entry_high=post_entry_high,
             ))
@@ -222,16 +254,22 @@ def replay_minute_signals(
 
 def prepare_minute_match(
     panel: pl.DataFrame, hits: list[MinuteReplayHit], *, next_open_exit: bool,
+    raw_fills: bool = False, checked_intraday: bool = False, exit_on_entry_seal: bool = False,
 ) -> MinuteMatchInput:
-    """Enter at the trigger close and use the existing daily matrix for exits."""
-    market = build_market_data_matrix(panel, field_columns={LEGACY_PRICE_SCALE} & set(panel.columns))
+    """Use confirmed minute fills for entries and the existing daily matrix for exits."""
+    if exit_on_entry_seal and not (checked_intraday and next_open_exit):
+        raise ValueError("Seal exits require verified intraday fills and next-open exits")
+    fields = set() if raw_fills else {LEGACY_PRICE_SCALE} & set(panel.columns)
+    market = build_market_data_matrix(panel, field_columns=fields)
     time_index = {date.fromisoformat(label[:10]): index for index, label in enumerate(market.timestamp_labels)}
     asset_index = {symbol: index for index, symbol in enumerate(market.symbols)}
     shape = market.shape
     entry = np.zeros(shape, dtype=np.uint8)
     score = np.zeros(shape, dtype=np.float32)
-    prices = np.full(shape, np.nan, dtype=np.float32)
-    post_highs = np.full(shape, np.nan, dtype=np.float32)
+    # An upward float32 rounding at an exact lot boundary can remove a whole lot.
+    dtype = np.float64 if raw_fills else np.float32
+    prices = np.full(shape, np.nan, dtype=dtype)
+    post_highs = np.full(shape, np.nan, dtype=dtype)
     has_post_high = False
     trigger_times = {}
     dropped = 0
@@ -249,8 +287,17 @@ def prepare_minute_match(
         trigger_times[hit.symbol, hit.trade_date] = hit.trigger_time
     candidate_count = int(entry.sum())
     exit_mask = np.zeros(shape, dtype=np.uint8)
+    if checked_intraday:
+        # A later closing seal cannot reject an already verified intraday fill.
+        filled = entry != 0
+        if exit_on_entry_seal:
+            exit_mask[filled] = market.limit_up_locked[filled]
+        locked = market.limit_up_locked.copy()
+        locked[filled] = False
+        locked.flags.writeable = False
+        market = replace(market, limit_up_locked=locked)
     codes = np.zeros(shape, dtype=np.int16)
-    for array in (entry, score, prices, post_highs, exit_mask, codes):
+    for array in (entry, score, exit_mask, codes):
         array.setflags(write=False)
     signals = SignalMatrix(entry, exit_mask, score, codes, codes, (), ())
     matched = build_market_matrix_from_signals(
@@ -258,7 +305,15 @@ def prepare_minute_match(
         signals,
         entry_delay_bars=0,
         exit_delay_bars=int(next_open_exit),
-        entry_price_override=prices,
-        entry_post_high=post_highs if has_post_high else None,
+        entry_price_override=None if raw_fills else prices,
+        entry_post_high=post_highs if has_post_high and not raw_fills else None,
     )
+    if raw_fills:
+        matched = exact_execution_prices(matched, panel)
+        prices *= matched.price_scale
+        post_highs *= matched.price_scale
+        prices.flags.writeable = post_highs.flags.writeable = False
+        matched = replace(
+            matched, entry_price=prices, entry_post_high=post_highs if has_post_high else None,
+        )
     return MinuteMatchInput(matched, candidate_count, trigger_times, dropped)
