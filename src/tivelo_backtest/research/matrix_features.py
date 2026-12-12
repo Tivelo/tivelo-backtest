@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from .. import _rust_match
 from .matrix import MarketDataMatrix, ValidBarIndex, _build_valid_bar_index
 from .matrix import SignalMatrix as SignalMatrix
 from .matrix import make_signal_matrix as make_signal_matrix
@@ -474,7 +475,14 @@ def rolling_mean(values: np.ndarray, window: int) -> np.ndarray:
         "rolling_mean",
         (source,),
         {"window": int(window)},
-        lambda: _rolling_reduce(source, window, np.mean),
+        # Nonstandard strides and very wide reductions have a different NumPy
+        # summation order. Preserve that order instead of forcing a layout copy.
+        lambda: (
+            _rust_match.rolling_mean(source, int(window))
+            if source.ndim == 2 and source.flags.c_contiguous and source.flags.aligned
+            and isinstance(window, (int, np.integer)) and 0 < window <= 8192
+            else _rolling_reduce(source, window, np.mean)
+        ),
     )
 
 
@@ -588,6 +596,14 @@ def _valid_rolling_reduce(
     if ddof < 0 or ddof >= window:
         raise ValueError("valid rolling ddof must be in [0, window)")
     index = _resolve_valid_bar_index(source, valid, bar_index)
+    if operation == _VALID_REDUCE_MEAN:
+        return _rust_match.valid_mean(
+            np.require(source, requirements=["C", "A"]),
+            np.ascontiguousarray(valid).view(np.uint8),
+            np.require(index.offsets, dtype=np.int64, requirements=["C", "A"]),
+            np.require(index.rows, dtype=np.int32, requirements=["C", "A"]),
+            int(window),
+        )
     return run_numba_parallel(
         lambda: _valid_rolling_kernel(
             source,

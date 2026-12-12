@@ -6,6 +6,8 @@ mod ledger;
 mod matrix_execution;
 mod matrix_preparation;
 #[cfg(feature = "python")]
+mod minute;
+#[cfg(feature = "python")]
 mod panel_execution;
 #[cfg(feature = "standalone")]
 pub mod standalone;
@@ -60,6 +62,7 @@ fn _rust_match(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module
     )?)?;
     module.add_function(wrap_pyfunction!(panel_execution::minute_price, module)?)?;
+    minute::register(module)?;
     module.add_class::<ledger::Inventory>()?;
     module.add_function(wrap_pyfunction!(strict_execution::match_openings, module)?)?;
     module.add_function(wrap_pyfunction!(

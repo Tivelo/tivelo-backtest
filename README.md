@@ -1,6 +1,6 @@
 # Tivelo Backtest
 
-独立回测包（`0.1.0a4`）。共享矩阵、兼容撮合与统计实现从 TSP 提取，不导入 `app.*`、数据引擎、供应商 SDK 或市场包。历史数据与信号由调用方显式提供；分钟取数通过回调注入。实现与验收状态见项目 `docs/engine-platform/implementation-status.md`。
+独立回测包（`0.1.0a5`）。共享矩阵、兼容撮合与统计实现从 TSP 提取，不导入 `app.*`、数据引擎、供应商 SDK 或市场包。历史数据与信号由调用方显式提供；分钟取数通过回调注入。实现与验收状态见项目 `docs/engine-platform/implementation-status.md`。
 
 `legacy` 保留 `legacy.tsp.v1` 的成交、浮点数值、仓位回退及连续曲线记账口径。缺分钟数据时的旧降级、取消后的部分结果和期末处理仍属兼容行为，不能作为严格新任务的成功输出。新的精确账户内核位于 `account`，严格日线参考入口位于 `daily`；CLI、参数网格和滚动验证均调用同一入口。完整宿主接入与规模验收仍待完成。
 
@@ -31,6 +31,19 @@ uv run --no-sync pytest -q
 maturin 将 Rust 原生模块打进 Python wheel。组合回测、独立候选、旧版逐标的回测、分钟成交价计算、严格日线与连续交易的撮合和账户结算使用原生内核。严格账户沿用现有十进制契约，原始价格、交易规则及授权价格视图仍通过既有接口输入。
 
 Python 包保留公开调用接口、策略回调、数据读取、扩展加载和报告输出。源码开发时先用 maturin 构建或以可编辑方式安装，执行模块随 wheel 提供。
+
+## 分钟批处理与研究接口
+
+从 `0.1.0a5` 起，`tivelo_backtest.minute` 接受调用方选定的分钟分区、原价锚点和参数。读取单个分区时，Polars 在 Rust 中执行列投影和标的过滤。仅在代码分组有序、组内时间严格递增时跳过排序。历史成交量直接从 Parquet 解码至按标的、分钟排列的数组。遇到不支持的结构或无法验证的复权锚点，返回 `None` 交由调用方按原流程验证。重复的有效分钟必须报错。
+
+- 时间戳采用交易所本地时间，不带时区。每个标的 241 个位置，覆盖 09:30 至 11:30 和 13:01 至 15:00。缺失值保留为 NaN。
+- `prepare_session` 会原地修改调用方传入的四个独占价格数组。成交量和成交额保留原单位。`first_pullbacks` 返回按分钟、标的排序的首个匹配位置。阈值、可选标的、实际入场及仓位由调用方提供。
+- `legacy.daily_prices` 使用日线矩阵的价格比例。`legacy.minute_prices` 使用行情中的双精度比例。两者共用交易日、标的对齐和原价还原，授权和数据加载由宿主处理。
+- `research.matrix_features` 共享任务级缓存和有效交易日索引。普通与有效交易日均线各自保持此前的累加精度。特殊数组布局和超长窗口沿用原计算路径。
+- `research.factor_metrics`、`fundamentals`、`mining`、`stats_v2`、`guardian` 接收表格或数组。自然日闭区间验证采用 `research.calendar_folds`，测试从训练结束次日开始。按交易日划分的任务仍使用 `studies`。
+- `research.regime_alignment` 和 `entry_filtering` 按前一交易日和数据可用时间过滤。`research.overlays` 与 `causality` 接受宿主传入的计算回调。因子注册、表达式规则、磁盘缓存和报告由宿主维护。
+
+独立合成样本见 `tests/test_native_minutes.py` 和 `tests/test_research_kernels.py`。
 
 ## 纯 Rust 日线试验版
 

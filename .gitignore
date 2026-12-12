@@ -8,3 +8,6 @@ __pycache__/
 build/
 dist/
 rust/target/
+# In-place maturin extensions are local build products.
+src/tivelo_backtest/_rust_match*.so
+src/tivelo_backtest/_rust_match*.pyd

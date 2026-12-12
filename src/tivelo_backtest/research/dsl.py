@@ -429,7 +429,7 @@ def _rolling_apply(inner: pl.Expr, op: str, n: int, extra: dict[str, float]) -> 
     raise AssertionError(op)
 
 
-def _compile_node(node: dict) -> tuple[pl.Expr | None, bool, bool]:
+def _compile_node(node: dict, *, compile_call=None) -> tuple[pl.Expr | None, bool, bool]:
     """返回 (expr, needs_symbol_window, is_bool)。
 
     needs_symbol_window=True 表示该子树含 ts 窗口逻辑但尚未挂 over;
@@ -442,14 +442,14 @@ def _compile_node(node: dict) -> tuple[pl.Expr | None, bool, bool]:
         # 基准列/base 因子/虚拟因子统一以列引用; 虚拟因子由调用方物化 (运行期缺列 fail-closed)
         return pl.col(node["value"]), False, False
     if kind == "unary":
-        operand, needs_window, _ = _compile_node(node["children"][0])
+        operand, needs_window, _ = _compile_node(node["children"][0], compile_call=compile_call)
         if operand is None:
             return None, False, False
         return -operand, needs_window, False
     if kind == "bin":
         op = node["value"]
-        left, left_window, _ = _compile_node(node["children"][0])
-        right, right_window, _ = _compile_node(node["children"][1])
+        left, left_window, _ = _compile_node(node["children"][0], compile_call=compile_call)
+        right, right_window, _ = _compile_node(node["children"][1], compile_call=compile_call)
         if left is None or right is None:
             return None, False, False
         if left_window:
@@ -472,7 +472,7 @@ def _compile_node(node: dict) -> tuple[pl.Expr | None, bool, bool]:
             return left | right, False, True
         return None, False, False
     if kind == "call":
-        return _compile_call(node)
+        return (compile_call or _compile_call)(node)
     return None, False, False
 
 

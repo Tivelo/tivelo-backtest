@@ -15,7 +15,7 @@ required-features = ["standalone"]
 
 [features]
 default = ["python"]
-python = ["dep:numpy", "dep:pyo3"]
+python = ["dep:numpy", "dep:pyo3", "dep:arrow-array", "dep:parquet"]
 standalone = ["dep:arrow-array", "dep:chrono", "dep:parquet", "dep:rayon", "dep:serde", "dep:serde_json"]
 
 [dependencies]

@@ -264,12 +264,12 @@ def temporal_error(tree: ast.Module) -> str | None:
     return None
 
 
-def _validate_grammar(tree: ast.Module) -> list[DslError]:
+def _validate_grammar(tree: ast.Module, *, max_statements=_MAX_STATEMENTS, allowed_expr_nodes=_ALLOWED_EXPR_NODES, forbidden_attrs=_FORBIDDEN_ATTRS, forbidden_pl_prefixes=_FORBIDDEN_PL_PREFIXES, root_names=_ROOT_NAMES) -> list[DslError]:
     errors: list[DslError] = []
     if len(tree.body) == 0:
         return [DslError("E201", "表达式为空")]
-    if len(tree.body) > _MAX_STATEMENTS:
-        return [DslError("E202", f"语句数超限 (>{_MAX_STATEMENTS})")]
+    if len(tree.body) > max_statements:
+        return [DslError("E202", f"语句数超限 (>{max_statements})")]
     assigned: set[str] = set()
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign):
@@ -284,18 +284,18 @@ def _validate_grammar(tree: ast.Module) -> list[DslError]:
         if isinstance(node, ast.Attribute):
             if node.attr.startswith("_"):
                 errors.append(DslError("E205", f"禁止访问下划线属性: {node.attr}"))
-            elif node.attr in _FORBIDDEN_ATTRS:
+            elif node.attr in forbidden_attrs:
                 errors.append(DslError("E206", f"禁止调用会执行任意回调的方法: {node.attr}"))
-            elif isinstance(node.value, ast.Name) and node.value.id == "pl" and node.attr.startswith(_FORBIDDEN_PL_PREFIXES):
+            elif isinstance(node.value, ast.Name) and node.value.id == "pl" and node.attr.startswith(forbidden_pl_prefixes):
                 errors.append(DslError("E207", f"禁止 IO 类调用: pl.{node.attr}"))
         elif isinstance(node, ast.Name):
-            if node.id not in assigned and node.id not in _ROOT_NAMES and node.id not in ("True", "False", "None"):
+            if node.id not in assigned and node.id not in root_names and node.id not in ("True", "False", "None"):
                 errors.append(DslError("E208", f"未定义的名字 (只允许 ctx/pl 与已赋值变量): {node.id}"))
         elif isinstance(node, ast.Lambda | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
                         | ast.Import | ast.ImportFrom | ast.For | ast.While | ast.With | ast.Try
                         | ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp | ast.Yield | ast.YieldFrom):
             errors.append(DslError("E209", f"不允许的语法: {type(node).__name__}"))
-        elif not isinstance(node, (*_ALLOWED_EXPR_NODES, ast.Load, ast.Store, ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.mod, ast.expr_context, ast.keyword)):
+        elif not isinstance(node, (*allowed_expr_nodes, ast.Load, ast.Store, ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.mod, ast.expr_context, ast.keyword)):
             errors.append(DslError("E210", f"不允许的表达式节点: {type(node).__name__}"))
     return errors
 

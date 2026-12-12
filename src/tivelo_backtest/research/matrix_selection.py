@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .matrix import MarketDataMatrix, SignalMatrix
+from .matrix import MarketDataMatrix, SignalMatrix, _finalize_signal_matrix
 from .matrix_features import (
     _cached_matrix_operation,
     active_matrix_compute_cache,
@@ -78,8 +78,12 @@ def build_pipeline_filter_mask(
     config: MatrixPipelineConfig,
     *,
     use_raw_prices: bool = False,
+    use_historical_st: bool = True,
 ) -> np.ndarray:
-    basic_mask = build_basic_filter_mask(market, config.basic_filter, use_raw_prices=use_raw_prices)
+    basic_mask = build_basic_filter_mask(
+        market, config.basic_filter,
+        use_raw_prices=use_raw_prices, use_historical_st=use_historical_st,
+    )
     if config.asset_mask is None:
         return basic_mask
 
@@ -99,16 +103,17 @@ def build_basic_filter_mask(
     config: dict,
     *,
     use_raw_prices: bool = False,
+    use_historical_st: bool = True,
 ) -> np.ndarray:
     cache = active_matrix_compute_cache()
     if cache is None:
-        return _build_basic_filter_mask_uncached(market, config, use_raw_prices)
+        return _build_basic_filter_mask_uncached(market, config, use_raw_prices, use_historical_st)
     return cache.get_or_compute(
         "basic_filter_mask",
         (),
         config,
-        lambda: _build_basic_filter_mask_uncached(market, config, use_raw_prices),
-        key_parts=(*cache.market_token(market), use_raw_prices),
+        lambda: _build_basic_filter_mask_uncached(market, config, use_raw_prices, use_historical_st),
+        key_parts=(*cache.market_token(market), use_raw_prices, use_historical_st),
     )
 
 
@@ -116,6 +121,7 @@ def _build_basic_filter_mask_uncached(
     market: MarketDataMatrix,
     config: dict,
     use_raw_prices: bool,
+    use_historical_st: bool = True,
 ) -> np.ndarray:
     mask = np.ones(market.shape, dtype=bool)
     if not config or not config.get("enabled", True):
@@ -149,7 +155,7 @@ def _build_basic_filter_mask_uncached(
             mask &= values <= float(maximum)
 
     if config.get("exclude_st"):
-        historical_st = market.fields.get("is_st")
+        historical_st = market.fields.get("is_st") if use_historical_st else None
         if historical_st is not None:
             mask &= historical_st == 0
         else:
@@ -182,3 +188,31 @@ def _symbol_in_boards(symbol: str, boards: list[str]) -> bool:
         if board == "北交所" and symbol.endswith(".BJ"):
             return True
     return False
+
+
+def apply_time_masks(
+    signals: SignalMatrix,
+    entry_time_mask: np.ndarray,
+    exit_time_mask: np.ndarray,
+) -> SignalMatrix:
+    if entry_time_mask.shape != (signals.shape[0],) or exit_time_mask.shape != (signals.shape[0],):
+        raise ValueError("time mask length does not match SignalMatrix")
+    entry_mask = np.asarray(entry_time_mask, dtype=bool)
+    exit_mask = np.asarray(exit_time_mask, dtype=bool)
+    entry = np.array(signals.entry, dtype=np.uint8, copy=True)
+    exit_ = np.array(signals.exit, dtype=np.uint8, copy=True)
+    entry[~entry_mask] = 0
+    exit_[~exit_mask] = 0
+    entry_codes = np.array(signals.entry_signal_code, dtype=np.int16, copy=True)
+    exit_codes = np.array(signals.exit_signal_code, dtype=np.int16, copy=True)
+    entry_codes[entry == 0] = -1
+    exit_codes[exit_ == 0] = -1
+    return _finalize_signal_matrix(
+        entry,
+        exit_,
+        signals.score,
+        entry_codes,
+        exit_codes,
+        entry_signal_ids=signals.entry_signal_ids,
+        exit_signal_ids=signals.exit_signal_ids,
+    )
