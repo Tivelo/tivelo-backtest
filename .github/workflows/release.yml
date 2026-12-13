@@ -16,14 +16,13 @@ permissions:
 
 jobs:
   build:
-    name: ${{ matrix.platform.name }} / CPython ${{ matrix.python }}
+    name: Build ${{ matrix.platform.name }} / cp311-abi3
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11', '3.12', '3.13']
-        platform:
+        platform: &platforms
           - name: windows-x64
             runner: windows-2025
             target: x86_64-pc-windows-msvc
@@ -44,7 +43,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
-          python-version: ${{ matrix.python }}
+          python-version: '3.11'
       - name: Verify release tag
         shell: python
         run: |
@@ -64,24 +63,26 @@ jobs:
           manylinux: ${{ matrix.platform.manylinux }}
           args: >-
             --release --locked --compatibility pypi --out dist
-            -i ${{ matrix.platform.manylinux == 'off' && 'python' || format('python{0}', matrix.python) }}
-      - uses: actions/upload-artifact@v6
-        with:
-          name: wheel-${{ matrix.platform.name }}-cp${{ matrix.python }}
-          path: dist/*.whl
-          if-no-files-found: error
+            -i ${{ matrix.platform.manylinux == 'off' && 'python' || 'python3.11' }}
+      - name: Install stable ABI auditor
+        run: |
+          python -m pip install --only-binary=:all: abi3audit==0.0.26
       - name: Verify wheel ABI and license metadata
         shell: python
         run: |
+          import subprocess
           import sys
           from email.parser import BytesParser
           from pathlib import Path
           from zipfile import ZipFile
 
           wheel, = Path("dist").glob("*.whl")
-          abi = f"cp{sys.version_info.major}{sys.version_info.minor}"
-          if wheel.stem.split("-")[-3:-1] != [abi, abi]:
-              raise SystemExit(f"Expected {abi}-{abi} wheel, got {wheel.name}")
+          if wheel.stem.split("-")[-3:-1] != ["cp311", "abi3"]:
+              raise SystemExit(f"Expected cp311-abi3 wheel, got {wheel.name}")
+          subprocess.run(
+              [sys.executable, "-m", "abi3audit", "--strict", "--summary", str(wheel)],
+              check=True,
+          )
           with ZipFile(wheel) as archive:
               metadata_path, = [path for path in archive.namelist() if path.endswith(".dist-info/METADATA")]
               metadata = BytesParser().parsebytes(archive.read(metadata_path))
@@ -92,8 +93,33 @@ jobs:
               dist_info = metadata_path.removesuffix("/METADATA")
               if any(f"{dist_info}/licenses/{file}" not in archive.namelist() for file in license_files):
                   raise SystemExit("Missing wheel license files")
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wheel-${{ matrix.platform.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  test:
+    name: Test ${{ matrix.platform.name }} / CPython ${{ matrix.python }}
+    needs: build
+    if: github.event_name == 'push' || inputs.build_only != true
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: *platforms
+        python: ['3.11', '3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: wheel-${{ matrix.platform.name }}
+          path: dist
       - name: Install and test the built wheel
-        if: github.event_name == 'push' || inputs.build_only != true
         shell: python
         run: |
           import subprocess
@@ -105,15 +131,14 @@ jobs:
               [sys.executable, "-m", "pip", "install", "--only-binary=:all:", str(wheel), "pytest>=8,<10"],
               check=True,
           )
-          from tivelo_backtest import _rust_match
-          assert callable(_rust_match.execute_matrix)
           subprocess.run(
-              [sys.executable, "-m", "pytest", "-q", "tests/test_legacy_execution.py",
+              [sys.executable, "-m", "pytest", "-q", "tests/test_package_boundary.py",
+               "tests/test_legacy_execution.py", "tests/test_research_kernels.py",
                "tests/test_shared_matrix.py", "tests/test_account.py", "tests/test_native_minutes.py"],
               check=True,
           )
       - name: Test minute kernels with the desktop Polars runtime
-        if: matrix.platform.name == 'windows-x64' && (github.event_name == 'push' || inputs.build_only != true)
+        if: matrix.platform.name == 'windows-x64'
         env:
           POLARS_FORCE_PKG: compat
         run: |
@@ -122,7 +147,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, test]
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:
@@ -144,7 +169,8 @@ jobs:
           wheels = list(Path("dist").iterdir())
           for path in wheels:
               name, wheel_version, python, abi, tags = path.stem.split("-")
-              if path.suffix != ".whl" or name != "tivelo_backtest" or version != wheel_version or python != abi:
+              if (path.suffix != ".whl" or name != "tivelo_backtest" or version != wheel_version
+                      or (python, abi) != ("cp311", "abi3")):
                   raise SystemExit(f"Unexpected artifact: {path.name}")
               if tags == "win_amd64":
                   platform = "windows-x64"
@@ -154,12 +180,8 @@ jobs:
                   platform = "linux-arm64" if tags.endswith("_aarch64") else "linux-x64"
               else:
                   raise SystemExit(f"Unexpected platform: {path.name}")
-              actual.add((platform, python))
-          expected = {
-              (platform, python)
-              for platform in ("windows-x64", "macos-arm64", "linux-x64", "linux-arm64")
-              for python in ("cp311", "cp312", "cp313")
-          }
+              actual.add(platform)
+          expected = {"windows-x64", "macos-arm64", "linux-x64", "linux-arm64"}
           if len(wheels) != len(expected) or actual != expected:
               raise SystemExit(f"Incomplete wheel matrix: {sorted(actual)}")
       - uses: pypa/gh-action-pypi-publish@release/v1

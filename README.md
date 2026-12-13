@@ -1,6 +1,6 @@
 # Tivelo Backtest
 
-独立回测包（`0.1.0a7`）。共享矩阵、兼容撮合与统计实现从 TSP 提取，不导入 `app.*`、数据引擎、供应商 SDK 或市场包。历史数据与信号由调用方显式提供；分钟取数通过回调注入。实现与验收状态见项目 `docs/engine-platform/implementation-status.md`。
+独立回测包（`0.1.0a8`）。共享矩阵、兼容撮合与统计实现从 TSP 提取，不导入 `app.*`、数据引擎、供应商 SDK 或市场包。历史数据与信号由调用方显式提供；分钟取数通过回调注入。实现与验收状态见项目 `docs/engine-platform/implementation-status.md`。
 
 `legacy` 保留 `legacy.tsp.v1` 的成交、浮点数值、仓位回退及连续曲线记账口径。缺分钟数据时的旧降级、取消后的部分结果和期末处理仍属兼容行为，不能作为严格新任务的成功输出。新的精确账户内核位于 `account`，严格日线参考入口位于 `daily`；CLI、参数网格和滚动验证均调用同一入口。完整宿主接入与规模验收仍待完成。
 
@@ -22,9 +22,9 @@ uv run --no-sync pytest -q
 
 ## 发布 Python wheel
 
-从 `0.1.0a7` 起，构建目标覆盖 Windows x64、macOS ARM64、Linux x64 和 Linux ARM64 上的标准 CPython 3.11、3.12、3.13。使用 Python 3.13 的宿主需要同步更新依赖锁，旧版 `cp311` 和 `cp312` 的 wheel 无法用于 `cp313`。
+从 `0.1.0a8` 起，原生内核使用 CPython 稳定二进制接口（`cp311-abi3`）。Windows x64、macOS ARM64、Linux x64 和 Linux ARM64 各构建一个 wheel。每个平台用同一文件验证标准 CPython 3.11、3.12、3.13 和 3.14。自由线程版不在支持范围内。已有宿主需更新依赖锁才能使用新包。
 
-可手动运行私有仓库中的 `.github/workflows/release.yml` 构建并测试安装包。推送与 `pyproject.toml` 版本一致的 `v` 标签时，只有 12 个 wheel 全部通过安装测试和完整性检查后，发布任务才会上传 PyPI。
+可手动运行 `.github/workflows/release.yml` 验证构建。新增 Python 版本时，先扩展安装测试矩阵，核对 NumPy、Polars 等依赖及原生内核。推送与 `pyproject.toml` 版本一致的 `v` 标签后，四个 wheel 须通过稳定接口审计、安装测试和完整性检查，发布任务才会上传 PyPI。
 
 首次发布需要配置 PyPI Trusted Publisher，绑定 `Tivelo/tivelo-backtest` 的 `release.yml` 和 `pypi` 环境。构建入口使用发布索引上的 `tivelo-contracts` 进行安装验证。
 
