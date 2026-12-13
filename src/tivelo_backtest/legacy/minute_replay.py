@@ -81,7 +81,7 @@ def _trigger_hhmm(value, market_timezone) -> str:
     return text[-5:] if text else ""
 
 
-def _scalar_limit_up_price(prev_close: float, limit_pct: float) -> float:
+def _scalar_limit_price(prev_close: float, limit_pct: float) -> float:
     cents = int(prev_close * 100 + 0.5)
     numerator = round((1 + limit_pct) * 100)
     return ((cents * numerator + 50) // 100) / 100
@@ -230,7 +230,7 @@ def replay_minute_signals(
                     else prev
                 )
                 limit = limit_for(symbol, day, name)
-                if limit is not None and raw >= _scalar_limit_up_price(reference, limit) - 1e-9:
+                if limit is not None and raw >= _scalar_limit_price(reference, limit) - 1e-9:
                     result.buy_limit_up += 1
                     continue
             entry_price = raw * factor if minute_prices_are_raw else minute_close
@@ -252,9 +252,46 @@ def replay_minute_signals(
     return result
 
 
+def _opening_limits(panel, time_index, asset_index, symbols, limit_for):
+    """Use the prior close in today's exchange units, never today's closing seal.
+
+    The host supplies the rule and any known adjustment scale. With adjusted
+    candles and no explicit scale, the two opening quotes give the same ratio.
+    Limit prices are compared in cents so a float32 quote on the boundary counts.
+    """
+    limits = np.zeros((len(time_index), len(asset_index)), dtype=np.uint8)
+    fields = ["symbol", "date", "open", "close", "raw_open", LEGACY_PRICE_SCALE, "name"]
+    quotes = (
+        panel.select([c if c in panel.columns else pl.lit(None).alias(c) for c in fields])
+        .filter(pl.col("symbol").is_in(sorted(symbols)))
+        .sort("symbol", "date")
+    )
+    previous = {}
+    for symbol, day, opening, close, raw_open, scale, name in quotes.iter_rows():
+        prior = previous.get(symbol)
+        if close and np.isfinite(close) and close > 0:
+            previous[symbol] = (close, name or "")
+        if prior is None or not opening or not np.isfinite(opening) or opening <= 0:
+            continue
+        pct = limit_for(symbol, day, prior[1])
+        if pct is None:
+            continue
+        if not scale or not np.isfinite(scale) or scale <= 0:
+            scale = opening / raw_open if raw_open and raw_open > 0 else 1.0
+        price = raw_open if raw_open and raw_open > 0 else opening / scale
+        reference = prior[0] / scale
+        if abs(price - _scalar_limit_price(reference, -pct)) < 0.005:
+            limits[time_index[day], asset_index[symbol]] = 1
+        elif abs(price - _scalar_limit_price(reference, pct)) < 0.005:
+            limits[time_index[day], asset_index[symbol]] = 2
+    limits.flags.writeable = False
+    return limits
+
+
 def prepare_minute_match(
     panel: pl.DataFrame, hits: list[MinuteReplayHit], *, next_open_exit: bool,
     raw_fills: bool = False, checked_intraday: bool = False, exit_on_entry_seal: bool = False,
+    limit_for=None,
 ) -> MinuteMatchInput:
     """Use confirmed minute fills for entries and the existing daily matrix for exits."""
     if exit_on_entry_seal and not (checked_intraday and next_open_exit):
@@ -316,4 +353,8 @@ def prepare_minute_match(
         matched = replace(
             matched, entry_price=prices, entry_post_high=post_highs if has_post_high else None,
         )
+    if limit_for is not None and candidate_count:
+        symbols = {symbol for symbol, _ in trigger_times}
+        limits = _opening_limits(panel, time_index, asset_index, symbols, limit_for)
+        matched = replace(matched, opening_limits=limits)
     return MinuteMatchInput(matched, candidate_count, trigger_times, dropped)

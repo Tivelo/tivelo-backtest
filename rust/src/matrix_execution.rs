@@ -138,6 +138,7 @@ pub(crate) struct Market<'a> {
     limit_up: Cow<'a, [u8]>,
     limit_down: Cow<'a, [u8]>,
     opening_exit_blocked: Option<Cow<'a, [u8]>>,
+    opening_limits: Option<Cow<'a, [u8]>>,
     entry_day: Cow<'a, [i32]>,
     exit_day: Cow<'a, [i32]>,
     entry_code: Cow<'a, [i16]>,
@@ -266,13 +267,7 @@ impl<'a> Market<'a> {
         }
     }
 
-    fn sell_block(
-        &self,
-        cell: usize,
-        config: &Config,
-        price_override: Option<f64>,
-        intraday_override: bool,
-    ) -> Option<&'static str> {
+    fn sell_block(&self, cell: usize, config: &Config, exit: &Exit) -> Option<&'static str> {
         if let Some(blocked) = &self.opening_exit_blocked {
             if !valid_price(self.exit_price(cell, config)) {
                 return Some("sell_suspended");
@@ -281,11 +276,20 @@ impl<'a> Market<'a> {
         }
         if self.tradable[cell] == 0 {
             Some("sell_suspended")
-        } else if !valid_price(price_override.unwrap_or_else(|| self.exit_price(cell, config))) {
+        } else if !valid_price(
+            exit.override_price
+                .unwrap_or_else(|| self.exit_price(cell, config)),
+        ) {
             Some("sell_invalid_price")
+        } else if let Some(limits) = &self.opening_limits
+            && (exit.timing == ExitTiming::Open
+                || (config.open_exit && exit.override_price.is_none()))
+        {
+            // The closing lock and the day's range are not known at the auction.
+            (limits[cell] == OPEN_LIMIT_DOWN).then_some("sell_limit_down")
         } else if self.limit_down[cell] != 0
-            && (price_override.is_none() || !intraday_override)
-            && (!intraday_override || config.close_exit)
+            && (exit.timing == ExitTiming::Close
+                || (config.close_exit && exit.override_price.is_none()))
         {
             Some("sell_limit_down")
         } else if self.one_price_limit_down(cell) {
@@ -478,13 +482,26 @@ fn python_hooks<'py>(hooks: &Bound<'py, PyAny>) -> PyResult<Hooks<'py>> {
     })
 }
 
+// Same encoding as MarketMatrix.opening_limits. An absent matrix retains
+// the legacy daily-bar lock model for callers without opening limit rules.
+const OPEN_LIMIT_DOWN: u8 = 1;
+const OPEN_LIMIT_UP: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq)]
+enum ExitTiming {
+    Scheduled,
+    Open,
+    Intraday,
+    Close,
+}
+
 #[derive(Clone, Copy)]
 struct Exit {
     reason: &'static str,
     signal_day: usize,
     signal_code: i16,
     override_price: Option<f64>,
-    intraday_override: bool,
+    timing: ExitTiming,
 }
 
 #[derive(Clone, Copy)]
@@ -537,7 +554,7 @@ impl Position {
         if self.pending.is_none() {
             self.pending = Some(Exit {
                 override_price: None,
-                intraday_override: true,
+                timing: ExitTiming::Scheduled,
                 ..exit
             });
             count(counts, "pending_exit");
@@ -641,17 +658,12 @@ fn risk_exit(
         .map(|profit| position.entry_price * (1.0 + profit.abs()))
         .filter(|&cand| valid_price(cand));
     let open = market.open.at(cell);
-    let low = market.low.at(cell);
-    let high = market.high.at(cell);
-    let close = market.close.at(cell);
-    let one_price_limit_up = market.one_price_limit_up(cell);
-    let limit_up_locked = market.limit_up[cell] != 0;
-    let decision = |reason, price, intraday_override| Exit {
+    let decision = |reason, price, timing| Exit {
         reason,
         signal_day: day,
         signal_code: -1,
         override_price: Some(price),
-        intraday_override,
+        timing,
     };
 
     if matches!(phase, RiskPhase::All | RiskPhase::Open) && valid_price(open) {
@@ -661,37 +673,44 @@ fn risk_exit(
             if stop_loss_line.is_some_and(|sl| open <= sl) {
                 reason = "stop_loss";
             }
-            return Some(decision(reason, open, true));
+            return Some(decision(reason, open, ExitTiming::Open));
         }
         if let Some(limit) = tp_line
             && !config.take_profit_close
             && open >= limit
-            && !(config.hold_limit_up && one_price_limit_up)
+            && !(config.hold_limit_up
+                && market.opening_limits.as_ref().map_or_else(
+                    || market.one_price_limit_up(cell),
+                    |limits| limits[cell] == OPEN_LIMIT_UP,
+                ))
         {
-            return Some(decision("take_profit", open, true));
+            return Some(decision("take_profit", open, ExitTiming::Open));
         }
     }
 
     if matches!(phase, RiskPhase::All | RiskPhase::Intraday) {
+        let low = market.low.at(cell);
+        let high = market.high.at(cell);
+        let close = market.close.at(cell);
         if let Some((price, reason)) = stop
             && valid_price(low)
             && low <= price
         {
-            return Some(decision(reason, price, true));
+            return Some(decision(reason, price, ExitTiming::Intraday));
         }
         if let Some(limit) = tp_line {
             if !config.take_profit_close {
                 if valid_price(high)
                     && high >= limit
-                    && !(config.hold_limit_up && one_price_limit_up)
+                    && !(config.hold_limit_up && market.one_price_limit_up(cell))
                 {
-                    return Some(decision("take_profit", limit, true));
+                    return Some(decision("take_profit", limit, ExitTiming::Intraday));
                 }
             } else if valid_price(close)
                 && close >= limit
-                && !(config.hold_limit_up && limit_up_locked)
+                && !(config.hold_limit_up && market.limit_up[cell] != 0)
             {
-                return Some(decision("take_profit", close, false));
+                return Some(decision("take_profit", close, ExitTiming::Close));
             }
         }
     }
@@ -732,7 +751,7 @@ fn scheduled_exit(
         signal_day: source,
         signal_code: code,
         override_price: None,
-        intraday_override: true,
+        timing: ExitTiming::Scheduled,
     }))
 }
 
@@ -785,10 +804,7 @@ fn close_price(
             }
         }
     }
-    if !force
-        && let Some(blocked) =
-            market.sell_block(cell, config, exit.override_price, exit.intraday_override)
-    {
+    if !force && let Some(blocked) = market.sell_block(cell, config, exit) {
         position.postpone(*exit, minute, counts);
         count(counts, blocked);
         return Ok(None);
@@ -987,7 +1003,8 @@ fn independent_close(
         (proceeds, profit, profit),
     )?);
     let entered_pre_close = !config.close_entry || market.intraday_entry(position.entry_cell);
-    let exited_pre_close = (exit.override_price.is_some() || config.open_exit) && exit.intraday_override;
+    let exited_pre_close =
+        (exit.override_price.is_some() || config.open_exit) && exit.timing != ExitTiming::Close;
     ledger.record_trade(
         market,
         position.asset,
@@ -1120,25 +1137,24 @@ fn independent(run: &Execution<'_, '_>, raw_candidates: usize) -> Result<Output>
         for &next in future {
             let (next_day, _) = market.axes(next);
             pos.duration += 1;
-            if pos.pending.is_none()
-                && let Some(exit) = risk_exit(market, config, &pos, next_day, next, RiskPhase::All)
-                && independent_close(
-                    run,
-                    &mut pos,
-                    Bar {
-                        day: next_day,
-                        cell: next,
-                    },
-                    exit,
-                    Closing::Independent,
-                    &mut ledger,
-                    &mut output,
-                )?
-            {
-                closed = true;
-                break;
-            }
-            if let Some(exit) = scheduled_exit(market, config, &pos, next_day, next, next == last)?
+            // Only one attempt per bar. An unfilled opening order remains pending;
+            // a later high or low cannot replace it or trigger a second attempt.
+            // Future missing quotes cannot move an opening liquidation to an earlier day.
+            let terminal = if config.open_exit {
+                next_day + 1 == market.days
+            } else {
+                next == last
+            };
+            let scheduled = || scheduled_exit(market, config, &pos, next_day, next, terminal);
+            let risk = || risk_exit(market, config, &pos, next_day, next, RiskPhase::All);
+            let decision = if config.open_exit || pos.pending.is_some() {
+                scheduled()?.or_else(risk)
+            } else if let Some(exit) = risk() {
+                Some(exit)
+            } else {
+                scheduled()?
+            };
+            if let Some(exit) = decision
                 && independent_close(
                     run,
                     &mut pos,
@@ -1161,7 +1177,7 @@ fn independent(run: &Execution<'_, '_>, raw_candidates: usize) -> Result<Output>
             }
         }
         if !closed {
-            if market.opening_exit_blocked.is_some() {
+            if config.open_exit || market.opening_exit_blocked.is_some() {
                 count(&mut output.counts, "open_position_at_end");
                 continue;
             }
@@ -1171,7 +1187,7 @@ fn independent(run: &Execution<'_, '_>, raw_candidates: usize) -> Result<Output>
                 signal_day: last_day,
                 signal_code: -1,
                 override_price: None,
-                intraday_override: true,
+                timing: ExitTiming::Scheduled,
             };
             independent_close(
                 run,
@@ -1560,7 +1576,7 @@ impl Portfolio {
             .iter()
             .filter(|pos| pos.pending.is_some())
             .count();
-        if market.opening_exit_blocked.is_some() {
+        if config.open_exit || market.opening_exit_blocked.is_some() {
             return Ok(());
         }
         let mut index = 0;
@@ -1587,7 +1603,7 @@ impl Portfolio {
                     signal_day: day,
                     signal_code: -1,
                     override_price: None,
-                    intraday_override: true,
+                    timing: ExitTiming::Scheduled,
                 };
                 let price =
                     hooks.refill(day, asset, cell, "sell", market.exit_price(cell, config))?;
@@ -1740,11 +1756,18 @@ fn portfolio(run: &Execution<'_, '_>) -> Result<Output> {
             pos.duration += 1;
         }
 
-        if config.entries_at_open {
+        if config.open_exit {
+            process_scheduled_exits(&mut account, run, day, false)?;
+        }
+        // A verified minute fill uses close_t plus a price override. The daily
+        // bar cannot establish that an intraday sale preceded that fill.
+        let minute_entry = market.entry_prices.is_some()
+            && market
+                .day_cells(day)
+                .any(|cell| market.entry[cell] != 0 && market.intraday_entry(cell));
+        if config.entries_at_open || minute_entry {
             process_risk_exits(&mut account, run, day, RiskPhase::Open)?;
-            if config.open_exit {
-                process_scheduled_exits(&mut account, run, day, false)?;
-            } else if config.minute_trigger {
+            if config.minute_trigger {
                 process_scheduled_exits(&mut account, run, day, true)?;
             }
             if day + 1 < market.days && config.max_positions > 0 {
@@ -1757,7 +1780,9 @@ fn portfolio(run: &Execution<'_, '_>) -> Result<Output> {
             }
         } else {
             process_risk_exits(&mut account, run, day, RiskPhase::All)?;
-            process_scheduled_exits(&mut account, run, day, false)?;
+            if !config.open_exit {
+                process_scheduled_exits(&mut account, run, day, false)?;
+            }
             if day + 1 < market.days && config.max_positions > 0 {
                 let selected = account.select(market, config, hooks, day)?;
                 account.buy(market, config, hooks, day, selected)?;
@@ -1841,6 +1866,9 @@ pub(crate) fn execute_matrix(
     let limit_up = matrix_array::<u8>(market, "limit_up_locked")?;
     let limit_down = matrix_array::<u8>(market, "limit_down_locked")?;
     let opening_exit_blocked_attr = market.getattr("opening_exit_blocked")?;
+    let opening_limits = market
+        .getattr("opening_limits")?
+        .extract::<Option<PyReadonlyArray2<'_, u8>>>()?;
     let entry_day = matrix_array::<i32>(market, "entry_signal_time")?;
     let exit_day = matrix_array::<i32>(market, "exit_signal_time")?;
     let entry_code = matrix_array::<i16>(market, "entry_signal_code")?;
@@ -1894,6 +1922,10 @@ pub(crate) fn execute_matrix(
         limit_up: buffer(&limit_up, shape, copy)?,
         limit_down: buffer(&limit_down, shape, copy)?,
         opening_exit_blocked,
+        opening_limits: opening_limits
+            .as_ref()
+            .map(|v| buffer(v, shape, copy))
+            .transpose()?,
         entry_day: buffer(&entry_day, shape, copy)?,
         exit_day: buffer(&exit_day, shape, copy)?,
         entry_code: buffer(&entry_code, shape, copy)?,
@@ -1962,6 +1994,7 @@ impl<'a> DenseMarket<'a> {
             limit_up: Cow::Borrowed(self.limit_up),
             limit_down: Cow::Borrowed(self.limit_down),
             opening_exit_blocked: None,
+            opening_limits: None,
             entry_day: Cow::Borrowed(self.entry_day),
             exit_day: Cow::Borrowed(self.exit_day),
             entry_code: Cow::Owned(missing_codes.clone()),

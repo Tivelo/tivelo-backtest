@@ -192,7 +192,7 @@ class TradeRecord:
     pnl_pct: float
     duration: int
     exit_reason: str  # "signal" | "stop_loss" | "take_profit" | "trailing_stop" | "trailing_take_profit" | "max_hold" | "end"
-    # 退出优先级 (高→低): pending_exit(历史挂单) > 风控(止损/移动止损/移动止盈) > signal(卖点) > max_hold(到期) > end
+    # 开盘先执行已挂单或到期的开盘退出。剩余持仓再检查风控，最后处理收盘退出。
     name: str = ""
     shares: float = 0.0
     lots: float = 0.0
@@ -472,9 +472,13 @@ class LegacySimulator:
                 if panel is None:
                     source = int(matrix.entry_signal_time[day, asset])
                     source = day if source < 0 else source
+                    if config.entry_fill != "close_t" or (
+                        matrix.entry_price is not None and np.isfinite(matrix.entry_price[day, asset])
+                    ):
+                        source = min(source, day - 1)
                     closes = matrix.close[max(0, source - 59) : source + 1, asset].astype(np.float64)
                 else:
-                    source = cell - int(config.entry_fill == "open_t+1")
+                    source = cell - int(config.entry_fill != "close_t")
                     closes = panel.closes[max(int(panel.first_row[asset]), source - 59) : source + 1]
                 finite = closes[np.isfinite(closes)]
                 if finite.size >= 2:
@@ -523,12 +527,12 @@ class LegacySimulator:
                 normalized = np.require(array, dtype=dtype, requirements=("C", "A"))
                 if normalized is not array:
                     fields[name] = normalized
-        if matrix.opening_exit_blocked is not None:
-            normalized = np.require(
-                matrix.opening_exit_blocked, dtype=np.uint8, requirements=("C", "A")
-            )
-            if normalized is not matrix.opening_exit_blocked:
-                fields["opening_exit_blocked"] = normalized
+        for name in ("opening_exit_blocked", "opening_limits"):
+            array = getattr(matrix, name)
+            if array is not None:
+                normalized = np.require(array, dtype=np.uint8, requirements=("C", "A"))
+                if normalized is not array:
+                    fields[name] = normalized
 
         working = replace(matrix, **fields) if fields else matrix
         limits = (

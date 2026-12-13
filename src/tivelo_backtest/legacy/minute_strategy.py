@@ -231,7 +231,7 @@ def run_minute_backtest(
     matched = prepare_minute_match(
         sim_panel, replay.hits, next_open_exit=matcher.exit_fill == "open_t+1",
         raw_fills=price_view is not None, checked_intraday=resolve_entry is not None,
-        exit_on_entry_seal=exit_on_entry_seal,
+        exit_on_entry_seal=exit_on_entry_seal, limit_for=limit_for,
     )
     del sim_panel
     matrix_ms = (time.perf_counter() - started) * 1000

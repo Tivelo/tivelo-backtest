@@ -191,6 +191,9 @@ class MarketMatrix:
     price_scale: np.ndarray | None = None
     # When set, opening-order fills carry their own quote and opening sellability.
     opening_exit_blocked: np.ndarray | None = None
+    # Opening quote relative to the host's price limits (0 normal, 1 down, 2 up).
+    # Separate from closing seals and from pre-verified opening-order fills.
+    opening_limits: np.ndarray | None = None
 
     def scale_at(self, time_id: int, asset_id: int) -> float:
         return 1.0 if self.price_scale is None else float(self.price_scale[time_id, asset_id])

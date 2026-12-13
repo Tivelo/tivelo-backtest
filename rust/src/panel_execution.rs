@@ -116,22 +116,28 @@ pub(crate) fn execute_simple_panel(
                 if stop.is_some() && entry_price == 0.0 {
                     return Err(PyZeroDivisionError::new_err("float division by zero"));
                 }
-                let reason = if stop
-                    .is_some_and(|loss| (close[row] - entry_price) / entry_price <= -loss.abs())
-                {
-                    "stop_loss"
-                } else if if exit_open {
+                let exit_price = if exit_open { open[row] } else { close[row] };
+                let signal = if exit_open {
                     adjacent && exit[row - 1] != 0
                 } else {
                     exit[row] != 0
-                } {
-                    "signal"
-                } else if max_hold.is_some_and(|max| duration as f64 >= max) {
-                    "max_hold"
-                } else {
-                    continue;
                 };
-                let exit_price = if exit_open { open[row] } else { close[row] };
+                let scheduled = if signal {
+                    Some("signal")
+                } else if max_hold.is_some_and(|max| duration as f64 >= max) {
+                    Some("max_hold")
+                } else {
+                    None
+                };
+                let stop_reason = stop
+                    .is_some_and(|loss| (exit_price - entry_price) / entry_price <= -loss.abs())
+                    .then_some("stop_loss");
+                let reason = if exit_open {
+                    scheduled.or(stop_reason)
+                } else {
+                    stop_reason.or(scheduled)
+                };
+                let Some(reason) = reason else { continue };
                 let pnl = if entry_price > 0.0 {
                     (exit_price - entry_price) / entry_price
                 } else {

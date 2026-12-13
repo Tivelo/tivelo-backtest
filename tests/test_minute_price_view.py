@@ -135,3 +135,26 @@ def test_missing_anchor_cannot_silently_skip_a_minute_day(tmp_path):
             load_day=lambda day: minutes(), evaluate_day=lambda *_: pytest.fail("missing day"),
             limit_for=lambda *_: 0.1, price_view=view,
         )
+
+
+@pytest.mark.parametrize("mode", ["full", "position"])
+def test_dynamic_opening_limit_is_not_overridden_by_later_recovery(mode, tmp_path):
+    # Prior raw close 10.60 with scale 2 becomes 5.30 with scale 4.
+    # The opening print at 4.77 is on the floor even if the high is 5.40.
+    frame = panel().with_columns(
+        pl.Series("raw_open", [20., 10.6, 4.77, 5.3]),
+        pl.Series("raw_low", [20., 10.6, 4.77, 5.3]),
+    )
+    result = run_legacy_minute(
+        frame, SimpleNamespace(daily_bars=3, evaluate=evaluate),
+        MatcherConfig(max_hold_days=2, exit_fill="open_t+1", stop_loss_pct=0.03),
+        start=DAY, end=DAY + timedelta(days=2), mode=mode,
+        minute_days=[DAY], load_day=lambda day: minutes(), limit_for=lambda *_: 0.1,
+        resolve_entry=partial(next_minute_limit, tick_size=0.01, minimum_room=0.05, shares_per_volume_unit=10),
+        exit_on_entry_seal=True, price_view=CompactView(), data_root=tmp_path,
+        options=SimulationOptions(include_monte_carlo=False),
+    )
+    (trade,) = result.simulation.trades
+    assert trade.exit_price == 5.3
+    assert trade.exit_reason == "signal"
+    assert trade.blocked_exit_days == 1
