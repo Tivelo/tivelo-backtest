@@ -45,6 +45,13 @@ def _runs(frame: pl.DataFrame) -> pl.DataFrame | None:
     runs = frame["symbol"].rle().struct.unnest()
     if runs["value"].n_unique() != runs.height or not runs["value"].is_sorted():
         return None
+    # Polars' compatibility runtime uses UInt64 indices. Both native kernels
+    # require u32 lengths, so leave oversized runs to the regular reader.
+    lengths = runs["len"]
+    if lengths.dtype != pl.UInt32:
+        if lengths.max() > np.iinfo(np.uint32).max:
+            return None
+        runs = runs.with_columns(lengths.cast(pl.UInt32))
     return runs
 
 

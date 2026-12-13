@@ -105,9 +105,16 @@ jobs:
           assert callable(_rust_match.execute_matrix)
           subprocess.run(
               [sys.executable, "-m", "pytest", "-q", "tests/test_legacy_execution.py",
-               "tests/test_shared_matrix.py", "tests/test_account.py"],
+               "tests/test_shared_matrix.py", "tests/test_account.py", "tests/test_native_minutes.py"],
               check=True,
           )
+      - name: Test minute kernels with the desktop Polars runtime
+        if: matrix.platform.name == 'windows-x64' && (github.event_name == 'push' || inputs.build_only != true)
+        env:
+          POLARS_FORCE_PKG: compat
+        run: |
+          python -m pip install --only-binary=:all: "polars[rtcompat]>=1.44,<1.45"
+          python -m pytest -q tests/test_native_minutes.py
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'

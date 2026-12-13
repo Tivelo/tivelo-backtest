@@ -177,6 +177,26 @@ def test_prefix_validity_uses_only_supplied_anchors_and_prior_bars():
         minute.prepare_session(bars, ref[:-1], upper, ref - 10, median, limits)
 
 
+@pytest.mark.parametrize("length", [7, 2**32 + 7], ids=["wide-index", "overflow"])
+def test_wide_symbol_runs_preserve_order_and_price_checks(monkeypatch, length):
+    bars = sample()
+    # Simulate the desktop kernel even on a 32-bit-index Polars installation.
+    # A wrapping cast would turn the oversized segment into a valid seven-row run.
+    runs = pl.DataFrame(
+        {"len": pl.Series([length, 7], dtype=pl.UInt64), "value": ["A", "B"]}
+    ).to_struct("symbol")
+    monkeypatch.setattr(pl.Series, "rle", lambda self: runs)
+
+    count = minute.ordered_symbol_count(bars)
+    restored = minute.restore_prices(bars, {"A": 14.0, "B": 14.0}, (0.2, 5))
+    if length == 7:
+        assert count == 2
+        assert restored["close"].to_list() == [2, 4, 6, 8, 10, 12, 14, 8, 9, 10, 11, 12, 13, 14]
+    else:
+        assert count is None
+        assert restored is None
+
+
 def test_order_checks_reject_duplicates_and_unordered_partitions():
     bars = sample()
     assert minute.ordered_symbol_count(bars) == 2
