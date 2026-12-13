@@ -22,7 +22,9 @@ uv run --no-sync pytest -q
 
 ## 发布 Python wheel
 
-私有仓库中的 `.github/workflows/release.yml` 可以手动运行构建和安装测试。推送与 `pyproject.toml` 版本一致的 `v` 标签时，测试通过的八个 wheel 由同一发布任务上传 PyPI。目标为 Windows x64、macOS ARM64、Linux x64 和 Linux ARM64 的 CPython 3.11 与 3.12。
+从 `0.1.0a7` 起，构建目标覆盖 Windows x64、macOS ARM64、Linux x64 和 Linux ARM64 上的标准 CPython 3.11、3.12、3.13。使用 Python 3.13 的宿主需要同步更新依赖锁，旧版 `cp311` 和 `cp312` 的 wheel 无法用于 `cp313`。
+
+可手动运行私有仓库中的 `.github/workflows/release.yml` 构建并测试安装包。推送与 `pyproject.toml` 版本一致的 `v` 标签时，只有 12 个 wheel 全部通过安装测试和完整性检查后，发布任务才会上传 PyPI。
 
 首次发布需要配置 PyPI Trusted Publisher，绑定 `Tivelo/tivelo-backtest` 的 `release.yml` 和 `pypi` 环境。构建入口使用发布索引上的 `tivelo-contracts` 进行安装验证。
 

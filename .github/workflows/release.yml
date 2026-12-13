@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11', '3.12']
+        python: ['3.11', '3.12', '3.13']
         platform:
           - name: windows-x64
             runner: windows-2025
@@ -70,14 +70,18 @@ jobs:
           name: wheel-${{ matrix.platform.name }}-cp${{ matrix.python }}
           path: dist/*.whl
           if-no-files-found: error
-      - name: Verify wheel license metadata
+      - name: Verify wheel ABI and license metadata
         shell: python
         run: |
+          import sys
           from email.parser import BytesParser
           from pathlib import Path
           from zipfile import ZipFile
 
           wheel, = Path("dist").glob("*.whl")
+          abi = f"cp{sys.version_info.major}{sys.version_info.minor}"
+          if wheel.stem.split("-")[-3:-1] != [abi, abi]:
+              raise SystemExit(f"Expected {abi}-{abi} wheel, got {wheel.name}")
           with ZipFile(wheel) as archive:
               metadata_path, = [path for path in archive.namelist() if path.endswith(".dist-info/METADATA")]
               metadata = BytesParser().parsebytes(archive.read(metadata_path))
@@ -154,7 +158,7 @@ jobs:
           expected = {
               (platform, python)
               for platform in ("windows-x64", "macos-arm64", "linux-x64", "linux-arm64")
-              for python in ("cp311", "cp312")
+              for python in ("cp311", "cp312", "cp313")
           }
           if len(wheels) != len(expected) or actual != expected:
               raise SystemExit(f"Incomplete wheel matrix: {sorted(actual)}")
