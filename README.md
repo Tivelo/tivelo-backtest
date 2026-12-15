@@ -6,7 +6,9 @@
 
 ## 许可
 
-**Tivelo 自有的回测引擎实现未经权利人单独书面授权不得商用。** 自有实现采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，按许可条款允许的用途可免费使用。教育机构、公益组织等的适用范围以许可证正文为准。
+Tivelo 自有实现采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，**不提供商业授权**。个人可免费自用，包括学习、研究、回测和使用本人资金在本人账户中辅助交易决策。个人投资以获利为目的或实际获利，不影响这项许可。
+
+个人自用许可不涵盖代客理财、企业经营或对外收费服务。许可原文已允许的其他用途不受影响。行情数据按各数据源的授权使用。详见[随包声明](NOTICE)。
 
 源自 TSP 并按 MIT 复用的代码继续适用 [MIT 许可证及原版权声明](LICENSE-MIT)。此前已经授予的 MIT 权利继续有效，详见 [许可说明](NOTICE)。wheel 的许可元数据列出随包分发的各项许可。
 
@@ -78,7 +80,7 @@ rust/target/release/tivelo-backtest request.json > result.json
 
 默认 `price_view` 为 `{"mode": "as_stored"}`，直接使用已提供的价格。自行计算固定前复权或后复权时，输入原价 OHLC 与每根日线对应的正累积因子 `cumulative_factor`，并传入 `{"mode": "qfq", "anchor": "2026-03-31"}` 或相应的 `hfq`。以观察范围内的末端锚点做前复权，以初始锚点做后复权。引擎用当日因子除以锚点因子缩放四价，成交记录使用原价，成交量保持原值。
 
-试验版覆盖普通日线流程，使用兼容撮合的浮点与交易规则。严格时点快照、分钟回放、既有因子 DSL 和商业扩展走 Python wheel 的原有接口。
+试验版覆盖普通日线流程，使用兼容撮合的浮点与交易规则。严格时点快照、分钟回放、既有因子 DSL 和需授权的扩展沿用 Python wheel 的原有接口。
 
 ## 独立调用
 
@@ -590,7 +592,7 @@ tivelo-backtest run --run run --snapshot snapshot --output result --extension-st
 tivelo-backtest inspect --archive result
 ```
 
-把 `identity` 返回的 `public_key` 交给签发方申请本机凭证。用 `extensions ... status` 查询凭证修订号，首次导入为 0。用 `extensions ... list` 查看活动版本，`switch rollback` 和 `switch disable` 均以当前摘要与代际为条件。研究节点显式选用 `mode=extension` 和相应的 `provider_id`。参数研究和重放同样支持 `--extension-state`。新运行锁记录扩展归档、原生入口和实际验证依赖。仅查看归档时无需安装商业包、启动 TSP 或持有有效凭证。
+把 `identity` 返回的 `public_key` 交给签发方申请本机凭证。用 `extensions ... status` 查询凭证修订号，首次导入为 0。用 `extensions ... list` 查看活动版本，`switch rollback` 和 `switch disable` 均以当前摘要与代际为条件。研究节点显式选用 `mode=extension` 和相应的 `provider_id`。参数研究和重放同样支持 `--extension-state`。新运行锁记录扩展归档、原生入口和实际验证依赖。仅查看归档时无需安装专业扩展包、启动 TSP 或持有有效凭证。
 
 ## 受控日线策略与锚点消去
 
@@ -673,7 +675,7 @@ market 指定 `adapter_id`、`distribution` 和 `configuration_json`。加载器
 
 ### 从结果归档复算
 
-`result-replay` 使用结果内的运行锁、策略和依赖定义，配合原便携快照和锁定的运行环境。对工作台导出的 ZIP，将解包后的 `output/` 用作 `--archive`。新归档与原清单一致时才发布。快照、运行环境、定义或复算输出不符时返回明确错误。商业价格视图的执行继续核对锁定扩展和使用权，使用 `--extension-state` 选定已有扩展安装。
+`result-replay` 使用结果内的运行锁、策略和依赖定义，配合原便携快照和锁定的运行环境。对工作台导出的 ZIP，将解包后的 `output/` 用作 `--archive`。新归档与原清单一致时才发布。快照、运行环境、定义或复算输出不符时返回明确错误。执行需授权的价格视图时，仍会核对锁定的扩展和使用权，使用 `--extension-state` 选定已有扩展安装。
 
 原环境的 CLI 只有 `run` 命令时，可在新 CLI 上恢复准备归档，再交给原环境运行。恢复沿用原运行锁和定义字节。
 
